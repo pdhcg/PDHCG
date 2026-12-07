@@ -110,7 +110,7 @@ static void project_psd_scaling(double *scaling, int start, int order, double *f
  * https://github.com/PolyU-IOR/HPR-SOCP
  *
  * When that mode is disabled, PSD blocks follow CARDAL's per-element scaling:
- * https://github.com/Lhongpei/CARDAL
+ * https://github.com/HongpeiLi/CARDAL
  */
 static void apply_cone_scaling_adjustment(double *scaling,
                                           const cone_blocks_t *cones,

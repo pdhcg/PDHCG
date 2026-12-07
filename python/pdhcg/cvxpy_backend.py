@@ -128,7 +128,7 @@ class PDHCG(ConicSolver):
             "  title  = {PDHCG: GPU-accelerated Primal-Dual Hybrid Conjugate Gradient QP solver},\n"
             "  author = {Li, Hongpei and collaborators},\n"
             "  year   = {2026},\n"
-            "  url    = {https://github.com/Lhongpei/PDHCG}\n"
+            "  url    = {https://github.com/pdhcg/PDHCG}\n"
             "}"
         )
 

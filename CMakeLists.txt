@@ -138,7 +138,7 @@ if(PDHCG_COMPILE_PREFOS)
 
     FetchContent_Declare(
       prefos
-      GIT_REPOSITORY https://github.com/Lhongpei/PreFOS.git
+      GIT_REPOSITORY https://github.com/HongpeiLi/PreFOS.git
       GIT_TAG        ${PREFOS_VERSION_TAG}
     )
 

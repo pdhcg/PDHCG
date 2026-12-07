@@ -1,13 +1,13 @@
 site_name: PDHCG
 site_description: A Solver for Large-Scale Quadratic Conic Programming
 site_author: Hongpei Li
-site_url: https://lhongpei.github.io/PDHCG/
+site_url: https://pdhcg.github.io/PDHCG/
 exclude_docs: |
   README.md
   overrides/
 
-repo_name: Lhongpei/PDHCG
-repo_url: https://github.com/Lhongpei/PDHCG
+repo_name: pdhcg/PDHCG
+repo_url: https://github.com/pdhcg/PDHCG
 
 nav:
   - Home: index.md
@@ -126,4 +126,4 @@ extra:
   generator: false
   social:
     - icon: fontawesome/brands/github
-      link: https://github.com/Lhongpei/PDHCG
+      link: https://github.com/pdhcg/PDHCG

@@ -28,7 +28,7 @@ Model
 
 Links
 -----
-* Repository: https://github.com/Lhongpei/PDHCG
+* Repository: https://github.com/pdhcg/PDHCG
 """
 
 from importlib.metadata import PackageNotFoundError, version
