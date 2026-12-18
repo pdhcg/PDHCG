@@ -119,6 +119,9 @@ static qp_problem_t *epigraph_objective_q_to_qc(const qp_problem_t *orig)
     memcpy(out->constraint_upper_bound, orig->constraint_upper_bound, (size_t)m_old * sizeof(double));
     out->constraint_lower_bound[m_old] = -INFINITY;
     out->constraint_upper_bound[m_old] = -orig->objective_constant;
+    out->affine_cone_offset = (double *)xcalloc((size_t)m_new, sizeof(double));
+    if (orig->affine_cone_offset)
+        memcpy(out->affine_cone_offset, orig->affine_cone_offset, (size_t)m_old * sizeof(double));
 
     int a_nnz_old = orig->constraint_matrix_num_nonzeros;
     out->constraint_matrix_num_nonzeros = a_nnz_old + lin_nnz + 1;
