@@ -23,12 +23,14 @@ limitations under the License.
 
 #include "cbf_parser.h"
 #include "utils.h"
+#include "parse_number.h"
 #include <ctype.h>
 #include <math.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <limits.h>
 #include <zlib.h>
 
 #define LINE_BUF_SIZE 8192
@@ -75,6 +77,8 @@ static cbf_reader_t *cbf_open(const char *filename)
             free(r);
             return NULL;
         }
+        /* A larger zlib buffer helps when reading large .cbf.gz files. */
+        (void)gzbuffer(r->gz, 128 * 1024);
     }
     else
     {
@@ -132,6 +136,68 @@ static char *cbf_next_line(cbf_reader_t *r)
             s[--len] = '\0';
         return s;
     }
+}
+
+static bool cbf_is_blank(char c)
+{
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
+}
+
+/* The coordinate lists dominate reading time, and sscanf is several times
+   slower than parsing their fields directly. These helpers read one field
+   at *cursor like the matching sscanf conversion and advance past it. */
+static bool cbf_parse_int(char **cursor, int *out)
+{
+    const char *p = *cursor;
+    while (cbf_is_blank(*p))
+        p++;
+    bool negative = false;
+    if (*p == '+' || *p == '-')
+        negative = *p++ == '-';
+    if (*p < '0' || *p > '9')
+        return false;
+    long long value = 0;
+    while (*p >= '0' && *p <= '9')
+    {
+        value = value * 10 + (*p++ - '0');
+        if (value > (long long)INT_MAX + 1)
+            return false;
+    }
+    if (negative)
+        value = -value;
+    if (value > INT_MAX)
+        return false;
+    *out = (int)value;
+    *cursor = (char *)p;
+    return true;
+}
+
+static bool cbf_parse_double(char **cursor, double *out)
+{
+    char *end;
+    double value = pdhcg_parse_double(*cursor, &end);
+    if (end == *cursor)
+        return false;
+    *out = value;
+    *cursor = end;
+    return true;
+}
+
+/* Copy one blank-separated word of at most size - 1 characters. */
+static bool cbf_parse_word(char **cursor, char *out, size_t size)
+{
+    const char *p = *cursor;
+    while (cbf_is_blank(*p))
+        p++;
+    size_t length = 0;
+    while (p[length] != '\0' && !cbf_is_blank(p[length]))
+        length++;
+    if (length == 0 || length >= size)
+        return false;
+    memcpy(out, p, length);
+    out[length] = '\0';
+    *cursor = (char *)p + length;
+    return true;
 }
 
 static bool cbf_parse_cone_name(const char *tok, cbf_cone_t *out)
@@ -254,7 +320,8 @@ static cbf_block_t *cbf_read_blocks(cbf_reader_t *r, int nblk, int *total_out, c
         }
         char cone_name[16];
         int dim = 0;
-        if (sscanf(ln, "%15s %d", cone_name, &dim) != 2 || dim <= 0)
+        char *cursor = ln;
+        if (!cbf_parse_word(&cursor, cone_name, sizeof(cone_name)) || !cbf_parse_int(&cursor, &dim) || dim <= 0)
         {
             fprintf(stderr, "[cbf] %s: bad cone line '%s'\n", ctx, ln);
             free(blk);
@@ -490,7 +557,8 @@ static bool cbf_read_objacoord(cbf_reader_t *r, cbf_state_t *s)
         }
         int col;
         double val;
-        if (sscanf(ln, "%d %lf", &col, &val) != 2)
+        char *cursor = ln;
+        if (!cbf_parse_int(&cursor, &col) || !cbf_parse_double(&cursor, &val))
         {
             fprintf(stderr, "[cbf] bad OBJACOORD entry '%s'\n", ln);
             return false;
@@ -563,7 +631,8 @@ static bool cbf_read_objqcoord(cbf_reader_t *r, cbf_state_t *s)
         }
         int i, j;
         double val;
-        if (sscanf(ln, "%d %d %lf", &i, &j, &val) != 3)
+        char *cursor = ln;
+        if (!cbf_parse_int(&cursor, &i) || !cbf_parse_int(&cursor, &j) || !cbf_parse_double(&cursor, &val))
         {
             fprintf(stderr, "[cbf] bad OBJQCOORD entry '%s'\n", ln);
             return false;
@@ -635,7 +704,8 @@ static bool cbf_read_acoord(cbf_reader_t *r, cbf_state_t *s)
         }
         int row, col;
         double val;
-        if (sscanf(ln, "%d %d %lf", &row, &col, &val) != 3)
+        char *cursor = ln;
+        if (!cbf_parse_int(&cursor, &row) || !cbf_parse_int(&cursor, &col) || !cbf_parse_double(&cursor, &val))
         {
             fprintf(stderr, "[cbf] bad ACOORD entry '%s'\n", ln);
             return false;
@@ -679,7 +749,8 @@ static bool cbf_read_bcoord(cbf_reader_t *r, cbf_state_t *s)
         }
         int row;
         double val;
-        if (sscanf(ln, "%d %lf", &row, &val) != 2)
+        char *cursor = ln;
+        if (!cbf_parse_int(&cursor, &row) || !cbf_parse_double(&cursor, &val))
         {
             fprintf(stderr, "[cbf] bad BCOORD entry '%s'\n", ln);
             return false;
@@ -782,6 +853,60 @@ cbf_build_layout(const cbf_state_t *s, int **lp_off_out, int **cone_off_out, int
 
 /* Sort (row, col) coordinates and coalesce duplicates into a CSR matrix.
    Returns malloc'd CsrComponent. */
+/* Rows up to this length use insertion sort; longer ones use qsort. */
+#define CBF_INSERTION_SORT_MAX 64
+
+typedef struct
+{
+    int col;
+    int position;
+    double val;
+} cbf_entry_t;
+
+static int cbf_entry_compare(const void *a, const void *b)
+{
+    const cbf_entry_t *x = (const cbf_entry_t *)a;
+    const cbf_entry_t *y = (const cbf_entry_t *)b;
+    if (x->col != y->col)
+        return x->col < y->col ? -1 : 1;
+    return (x->position > y->position) - (x->position < y->position);
+}
+
+/* Stable insertion sort by column: quadratic, but fast for the usual short rows. */
+static void cbf_sort_short_row(int *col_ind, double *val, int length)
+{
+    for (int i = 1; i < length; ++i)
+    {
+        int c = col_ind[i];
+        double v = val[i];
+        int j = i - 1;
+        while (j >= 0 && col_ind[j] > c)
+        {
+            col_ind[j + 1] = col_ind[j];
+            val[j + 1] = val[j];
+            j--;
+        }
+        col_ind[j + 1] = c;
+        val[j + 1] = v;
+    }
+}
+
+/* Sort a long row by column. The position tie-break keeps duplicates in file
+   order, so they are summed in the same order as after the short-row sort. */
+static void cbf_sort_long_row(int *col_ind, double *val, int length)
+{
+    cbf_entry_t *entries = (cbf_entry_t *)safe_malloc((size_t)length * sizeof(cbf_entry_t));
+    for (int i = 0; i < length; ++i)
+        entries[i] = (cbf_entry_t){col_ind[i], i, val[i]};
+    qsort(entries, (size_t)length, sizeof(cbf_entry_t), cbf_entry_compare);
+    for (int i = 0; i < length; ++i)
+    {
+        col_ind[i] = entries[i].col;
+        val[i] = entries[i].val;
+    }
+    free(entries);
+}
+
 static CsrComponent *
 cbf_coo_to_csr(int m, int n, int nnz, const int *rows, const int *cols, const double *vals, int *out_nnz)
 {
@@ -815,21 +940,10 @@ cbf_coo_to_csr(int m, int n, int nnz, const int *rows, const int *cols, const do
     {
         int s = row_ptr[r];
         int e = row_ptr[r + 1];
-        /* Insertion sort — CBF rows are typically short. */
-        for (int i = s + 1; i < e; ++i)
-        {
-            int c = col_ind[i];
-            double v = val[i];
-            int j = i - 1;
-            while (j >= s && col_ind[j] > c)
-            {
-                col_ind[j + 1] = col_ind[j];
-                val[j + 1] = val[j];
-                j--;
-            }
-            col_ind[j + 1] = c;
-            val[j + 1] = v;
-        }
+        if (e - s > CBF_INSERTION_SORT_MAX)
+            cbf_sort_long_row(col_ind + s, val + s, e - s);
+        else
+            cbf_sort_short_row(col_ind + s, val + s, e - s);
         int new_s = write;
         int i = s;
         while (i < e)
