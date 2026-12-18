@@ -16,7 +16,9 @@
 
 The small models have closed-form solutions. The low-rank middle matrix D is
 checked against equivalent models without D: folding a PSD D into R, or
-expanding an indefinite D into an explicit Q.
+expanding an indefinite D into an explicit Q. A diagonal term in Q keeps
+those models strongly convex, so each has one solution and both forms must
+reach it; without it, the rank-6 objective converges too slowly to compare.
 """
 
 import numpy as np
@@ -97,21 +99,24 @@ def random_problem(seed, n=40, rank=6, rows=20):
     return sp.csr_matrix(r), a, rng.standard_normal(n), rng.standard_normal(rows)
 
 
-def solve(device, r, a, c, b, *, d=None, q=None, iteration_limit=5000):
+def solve(device, r, a, c, b, *, d=None, shift=1.0, q=None):
+    """Solve with objective 0.5 x^T (shift I + Q + R^T D R) x + c^T x."""
+    q = shift * sp.identity(c.size, format="csr") + (q if q is not None else 0)
     model = configure(Model(
         objective_vector=c, constraint_matrix=a,
         constraint_lower_bound=b, constraint_upper_bound=b,
-        objective_matrix=q, objective_matrix_low_rank=r, objective_matrix_low_rank_middle=d,
+        objective_matrix=sp.csr_matrix(q), objective_matrix_low_rank=r,
+        objective_matrix_low_rank_middle=d,
         variable_lower_bound=np.full(c.size, -10.0), variable_upper_bound=np.full(c.size, 10.0),
-    ), tolerance=1e-4, iteration_limit=iteration_limit)
+    ), iteration_limit=20000)
     model.ModelSense = PDHCG.MINIMIZE
     model.optimize(device=device)
-    assert model.Status in ("OPTIMAL", "ITERATION_LIMIT")
+    assert model.Status == "OPTIMAL"
     return model.X, model.ObjVal
 
 
 def assert_close(x, y):
-    np.testing.assert_allclose(x, y, rtol=1e-2, atol=1e-2)
+    np.testing.assert_allclose(x, y, rtol=0, atol=1e-4)
 
 
 def test_identity_middle_matches_no_middle(solver_device):
@@ -148,14 +153,16 @@ def test_indefinite_middle_matches_explicit_q(solver_device):
     d = eigenvectors @ np.diag(eigenvalues) @ eigenvectors.T
     d = 0.5 * (d + d.T)
     assert np.min(np.linalg.eigvalsh(d)) < 0
-    # An indefinite D cannot be folded into R; compare with Q = R^T D R.
+    # An indefinite D cannot be folded into R; compare with Q = R^T D R. The
+    # shift makes 4 I + R^T D R positive definite while D stays indefinite.
     dense_r = r.toarray()
     q = dense_r.T @ d @ dense_r
     q = 0.5 * (q + q.T)
-    _, expected = solve(solver_device, None, a, c, b, q=sp.csr_matrix(q), iteration_limit=20000)
-    _, actual = solve(solver_device, r, a, c, b, d=d, iteration_limit=20000)
-    # The objective is the most stable quantity on a nonconvex problem.
-    assert abs(expected - actual) / (abs(expected) + 1.0) < 1e-3
+    assert np.min(np.linalg.eigvalsh(q + 4.0 * np.eye(c.size))) > 0
+    expected, expected_objective = solve(solver_device, None, a, c, b, q=q, shift=4.0)
+    actual, actual_objective = solve(solver_device, r, a, c, b, d=d, shift=4.0)
+    assert_close(expected, actual)
+    assert actual_objective == pytest.approx(expected_objective, abs=1e-4)
 
 
 def test_sparse_middle_matches_dense_middle(solver_device):
