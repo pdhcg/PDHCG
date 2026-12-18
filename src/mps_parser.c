@@ -22,6 +22,7 @@ limitations under the License.
 #include <limits.h>
 #include <math.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -29,130 +30,124 @@ limitations under the License.
 
 #define READER_BUFFER_SIZE (4 * 1024 * 1024)
 
-typedef struct NameNode
+/* Open-addressing map from names to dense indices in insertion order. Each
+   slot keeps a name's hash and its offset in one contiguous buffer, so a
+   lookup usually reads one slot and one name instead of following a chain
+   of separately allocated nodes. */
+typedef struct
 {
-    char *name;
-    int index;
-    struct NameNode *next;
-} NameNode;
+    uint32_t hash;
+    int index; /* -1 marks an empty slot */
+    size_t name_offset;
+} NameSlot;
 
 typedef struct
 {
-    NameNode **buckets;
-    size_t num_buckets;
+    NameSlot *slots;
+    size_t capacity; /* power of two, at least twice size */
     size_t size;
+    char *names;
+    size_t names_used;
+    size_t names_capacity;
 } NameMap;
 
-static unsigned long hash_string(const char *str)
+static uint32_t hash_name(const char *name)
 {
-    unsigned long hash = 5381;
-    int c;
-    while ((c = *str++))
-    {
-        hash = ((hash << 5) + hash) + c;
-    }
-    return hash;
+    uint64_t hash = UINT64_C(1469598103934665603);
+    for (const unsigned char *p = (const unsigned char *)name; *p; ++p)
+        hash = (hash ^ *p) * UINT64_C(1099511628211);
+    /* FNV-1a mixes the low bits poorly; finish with a MurmurHash3 step. */
+    hash ^= hash >> 33;
+    hash *= UINT64_C(0xff51afd7ed558ccd);
+    hash ^= hash >> 33;
+    return (uint32_t)hash;
 }
 
-static void namemap_init(NameMap *map, size_t num_buckets)
+static NameSlot *namemap_allocate_slots(size_t capacity)
 {
-    map->num_buckets = num_buckets;
-    map->size = 0;
-    map->buckets = safe_calloc(num_buckets, sizeof(NameNode *));
+    NameSlot *slots = safe_malloc(capacity * sizeof(NameSlot));
+    for (size_t i = 0; i < capacity; ++i)
+        slots[i].index = -1;
+    return slots;
+}
+
+static void namemap_init(NameMap *map, size_t capacity)
+{
+    memset(map, 0, sizeof(NameMap));
+    map->capacity = 16;
+    while (map->capacity < capacity)
+        map->capacity *= 2;
+    map->slots = namemap_allocate_slots(map->capacity);
 }
 
 static void namemap_resize(NameMap *map)
 {
-    int old_num_buckets = map->num_buckets;
-    NameNode **old_buckets = map->buckets;
-
-    int new_num_buckets = old_num_buckets * 2;
-    map->num_buckets = new_num_buckets;
-    map->buckets = safe_calloc(new_num_buckets, sizeof(NameNode *));
-
-    for (int i = 0; i < old_num_buckets; ++i)
+    size_t capacity = map->capacity * 2;
+    NameSlot *slots = namemap_allocate_slots(capacity);
+    for (size_t i = 0; i < map->capacity; ++i)
     {
-        NameNode *current = old_buckets[i];
-        while (current)
-        {
-            NameNode *next = current->next;
-
-            unsigned long h = hash_string(current->name) % (unsigned long)new_num_buckets;
-
-            current->next = map->buckets[h];
-            map->buckets[h] = current;
-
-            current = next;
-        }
+        if (map->slots[i].index < 0)
+            continue;
+        size_t j = map->slots[i].hash & (capacity - 1);
+        while (slots[j].index >= 0)
+            j = (j + 1) & (capacity - 1);
+        slots[j] = map->slots[i];
     }
-
-    free(old_buckets);
+    free(map->slots);
+    map->slots = slots;
+    map->capacity = capacity;
 }
 
 static void namemap_free(NameMap *map)
 {
-    if (!map || !map->buckets)
+    if (!map)
         return;
-    for (size_t i = 0; i < map->num_buckets; ++i)
-    {
-        NameNode *current = map->buckets[i];
-        while (current)
-        {
-            NameNode *to_free = current;
-            current = current->next;
-            free(to_free->name);
-            free(to_free);
-        }
-    }
-    free(map->buckets);
+    free(map->slots);
+    free(map->names);
     memset(map, 0, sizeof(NameMap));
+}
+
+/* Return the slot holding name, or the empty slot where it belongs. */
+static size_t namemap_find(const NameMap *map, const char *name, uint32_t hash)
+{
+    size_t mask = map->capacity - 1;
+    size_t i = hash & mask;
+    while (map->slots[i].index >= 0 &&
+           (map->slots[i].hash != hash || strcmp(map->names + map->slots[i].name_offset, name) != 0))
+        i = (i + 1) & mask;
+    return i;
 }
 
 static int namemap_get(const NameMap *map, const char *name)
 {
-    unsigned long h = hash_string(name) % (unsigned long)map->num_buckets;
-    for (NameNode *p = map->buckets[h]; p; p = p->next)
-    {
-        if (strcmp(p->name, name) == 0)
-        {
-            return p->index;
-        }
-    }
-    return -1;
+    return map->slots[namemap_find(map, name, hash_name(name))].index;
 }
 
 static int namemap_put(NameMap *map, const char *name)
 {
-
-    if (map->size >= map->num_buckets * 0.75)
-    {
+    if (2 * (map->size + 1) > map->capacity)
         namemap_resize(map);
-    }
 
-    unsigned long h = hash_string(name) % (unsigned long)map->num_buckets;
+    uint32_t hash = hash_name(name);
+    size_t i = namemap_find(map, name, hash);
+    if (map->slots[i].index >= 0)
+        return map->slots[i].index;
 
-    for (NameNode *p = map->buckets[h]; p; p = p->next)
+    size_t length = strlen(name) + 1;
+    if (map->names_used + length > map->names_capacity)
     {
-        if (strcmp(p->name, name) == 0)
-        {
-            return p->index;
-        }
+        size_t capacity = map->names_capacity ? map->names_capacity : 4096;
+        while (map->names_used + length > capacity)
+            capacity *= 2;
+        map->names = safe_realloc(map->names, capacity);
+        map->names_capacity = capacity;
     }
-
-    NameNode *new_node = safe_malloc(sizeof(NameNode));
-
-    new_node->name = strdup(name);
-    if (!new_node->name)
-    {
-        free(new_node);
-        return -1;
-    }
-
-    new_node->index = map->size++;
-    new_node->next = map->buckets[h];
-    map->buckets[h] = new_node;
-
-    return new_node->index;
+    memcpy(map->names + map->names_used, name, length);
+    map->slots[i].hash = hash;
+    map->slots[i].index = (int)map->size++;
+    map->slots[i].name_offset = map->names_used;
+    map->names_used += length;
+    return map->slots[i].index;
 }
 
 typedef struct

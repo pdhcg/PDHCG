@@ -363,6 +363,40 @@ static int test_quadratic_constraint_entry_order(void)
     return 0;
 }
 
+static int test_many_names(void)
+{
+    /* Enough names to grow both name maps several times. Column j has one
+       entry in row 7j mod NUM, so every row and column is looked up after
+       the maps have been resized. */
+    enum { NUM = 3000 };
+    static char model[NUM * 48 + 256];
+    size_t used = (size_t)snprintf(model, sizeof(model), "NAME MANY\nROWS\n N OBJ\n");
+    for (int row = 0; row < NUM; ++row)
+        used += (size_t)snprintf(model + used, sizeof(model) - used, " E ROW%d\n", row);
+    used += (size_t)snprintf(model + used, sizeof(model) - used, "COLUMNS\n");
+    for (int col = 0; col < NUM; ++col)
+        used += (size_t)snprintf(model + used, sizeof(model) - used, " COL%d ROW%d %d\n", col, 7 * col % NUM, col + 1);
+    used += (size_t)snprintf(model + used, sizeof(model) - used, "ENDATA\n");
+    CHECK(used < sizeof(model));
+
+    const char *path = "test_mps_parser_names_tmp.mps";
+    CHECK(write_model(path, model));
+    qp_problem_t *problem = read_mps_file(path);
+    remove(path);
+    CHECK(problem != NULL);
+    CHECK(problem->num_variables == NUM && problem->num_constraints == NUM);
+    const CsrComponent *A = problem->constraint_matrix;
+    for (int col = 0; col < NUM; ++col)
+    {
+        int row = 7 * col % NUM;
+        CHECK(A->row_ptr[row + 1] - A->row_ptr[row] == 1);
+        CHECK(A->col_ind[A->row_ptr[row]] == col);
+        CHECK(check_close(A->val[A->row_ptr[row]], col + 1.0));
+    }
+    qp_problem_free(problem);
+    return 0;
+}
+
 static int test_maximize_keeps_quadratic_constraints(void)
 {
     /* max x subject to x^2 <= 4: only the objective changes sign. */
@@ -408,5 +442,6 @@ int main(void)
     CHECK(test_repeated_qcmatrix_sections(1) == 0);
     CHECK(test_quadratic_constraint_entry_order() == 0);
     CHECK(test_maximize_keeps_quadratic_constraints() == 0);
+    CHECK(test_many_names() == 0);
     return 0;
 }
