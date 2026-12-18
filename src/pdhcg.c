@@ -579,7 +579,9 @@ qp_problem_t *create_qp_problem(const double *objective_c,
             double hi = prob->variable_upper_bound[variable];
             int lo_finite = isfinite(lo) && lo > -1e30;
             int hi_finite = isfinite(hi) && hi < 1e30;
-            if (lo_finite || hi_finite)
+            /* Scalar PSD blocks become ordinary bounds before solving. */
+            if ((lo_finite || hi_finite) &&
+                !(prob->cones.type[cone] == CONE_PSD && prob->cones.v_dim[cone] == 1))
             {
                 fprintf(stderr,
                         "[create_qp_problem] cone %d slot %d has a finite box bound "

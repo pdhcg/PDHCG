@@ -22,6 +22,14 @@ limitations under the License.
 extern "C"
 {
 #endif
+    /* Reduce 1x1/2x2 PSD blocks after QCQP conversion and optional presolve.
+       Returns source unchanged when no conversion is needed, or NULL on failure.
+       The result may share source storage: keep source alive and release the
+       result with free_preprocessed_conic_problem. */
+    qp_problem_t *preprocess_conic_problem(const qp_problem_t *source);
+    void free_preprocessed_conic_problem(qp_problem_t *problem, const qp_problem_t *source);
+    void postprocess_conic_solution(pdhcg_result_t *result, const qp_problem_t *source);
+
     /* Copy canonical problem arrays to the current device. Descriptors stay on
        the host; cone and quadratic-constraint metadata are borrowed from problem,
        which must outlive the copy. Missing starts and matrices remain NULL.

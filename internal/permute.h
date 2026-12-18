@@ -27,6 +27,10 @@ extern "C"
 
     bool permute_problem(qp_problem_t *qp, int *row_perm, int *col_perm);
 
+    /* Reorder owned arrays and matrices with new-to-old maps; NULL leaves that
+       dimension unchanged. Maps must be valid. Cone block metadata stays intact. */
+    void permute_problem_data(qp_problem_t *qp, const int *row_perm, const int *col_perm);
+
     qp_problem_t *permute_problem_return_new(const qp_problem_t *qp, int *row_perm, int *col_perm);
 
     void generate_cone_aware_permutation(const qp_problem_t *qp, permute_method_t method, int block_size, int *perm);

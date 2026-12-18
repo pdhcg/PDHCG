@@ -42,25 +42,12 @@ pdhcg_result_t *optimize(const pdhg_parameters_t *input_params, const qp_problem
     {
         transformed = qcqp_to_socp_qp(original_problem, params->default_cone_type);
         if (!transformed)
-        {
-            fprintf(stderr, "Error: QCQP -> SOCP transformation failed; cannot solve.\n");
             return NULL;
-        }
-        if (params->verbose >= 1)
-        {
-            const char *form_name = (params->default_cone_type == CONE_STANDARD_SOC) ? "standard" : "rotated";
-            fprintf(stderr,
-                    "[QCQP] %d quadratic constraint(s) reformulated as %d "
-                    "%s SOC block(s); extended problem: %d vars, "
-                    "%d rows, %d nnz.\n",
-                    original_problem->num_quadratic_constraints,
-                    transformed->cones.num_cones,
-                    form_name,
-                    transformed->num_variables,
-                    transformed->num_constraints,
-                    transformed->constraint_matrix_num_nonzeros);
-        }
         original_problem = transformed;
+        if (params->verbose >= 1)
+            fprintf(stderr, "[QCQP] %d quadratic constraint(s) reformulated; %d vars, %d rows, %d nnz.\n",
+                    input_problem->num_quadratic_constraints, transformed->num_variables,
+                    transformed->num_constraints, transformed->constraint_matrix_num_nonzeros);
     }
 
     pdhcg_presolve_info_t *presolve_info = NULL;
@@ -81,10 +68,7 @@ pdhcg_result_t *optimize(const pdhg_parameters_t *input_params, const qp_problem
                     pdhg_final_log(result, params);
                 }
                 pdhcg_presolve_info_free(presolve_info);
-                if (transformed)
-                {
-                    qp_problem_free(transformed);
-                }
+                qp_problem_free(transformed);
                 return result;
             }
 
@@ -94,6 +78,16 @@ pdhcg_result_t *optimize(const pdhg_parameters_t *input_params, const qp_problem
             }
         }
     }
+
+    const qp_problem_t *conic_source = working_problem;
+    qp_problem_t *preprocessed_problem = preprocess_conic_problem(conic_source);
+    if (!preprocessed_problem)
+    {
+        pdhcg_presolve_info_free(presolve_info);
+        qp_problem_free(transformed);
+        return NULL;
+    }
+    working_problem = preprocessed_problem;
 
     if (working_problem->num_constraints == 0 || working_problem->constraint_matrix == NULL)
     {
@@ -155,14 +149,16 @@ pdhcg_result_t *optimize(const pdhg_parameters_t *input_params, const qp_problem
     //   feasibility_polish(params, state);
     // }
 
-    pdhcg_result_t *result = create_result_from_state(state, original_problem);
+    pdhcg_result_t *result = create_result_from_state(state, conic_source);
+    postprocess_conic_solution(result, conic_source);
 
     if (presolve_info && presolve_info->reduced_problem)
     {
         if (!pdhcg_postsolve(presolve_info, result, original_problem))
         {
             fprintf(stderr, "Error: PreFOS primal-dual postsolve failed.\n");
-            result->termination_reason = TERMINATION_REASON_UNSPECIFIED;
+            pdhcg_result_free(result);
+            result = NULL;
         }
     }
     if (working_problem_needs_free)
@@ -172,13 +168,12 @@ pdhcg_result_t *optimize(const pdhg_parameters_t *input_params, const qp_problem
 
     restore_qcqp_result_dimensions(result, transformed ? input_problem : NULL);
 
-    pdhg_final_log(result, params);
+    if (result)
+        pdhg_final_log(result, params);
     pdhg_solver_state_free(state);
+    free_preprocessed_conic_problem(preprocessed_problem, conic_source);
     pdhcg_presolve_info_free(presolve_info);
-    if (transformed)
-    {
-        qp_problem_free(transformed);
-    }
+    qp_problem_free(transformed);
     DEVICE_CHECK(pdhcg_device_last_error());
     return result;
 }

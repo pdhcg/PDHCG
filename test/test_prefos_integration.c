@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-#include "pdhcg_types.h"
+#include "pdhcg.h"
 #include "presolve_wrapper.h"
 
 #include <math.h>
@@ -349,6 +349,61 @@ static int test_diagonal_middle_matrix(void)
     return 0;
 }
 
+static int test_small_psd_solver(int order)
+{
+    int n = 1 + order * (order + 1) / 2;
+    double q[16] = {0}, objective[4] = {0}, lower[4], upper[4];
+    double expected[4] = {2.0, 0.0, 0.0, 0.0};
+    for (int i = 0; i < n; ++i)
+    {
+        q[i * n + i] = 1.0;
+        lower[i] = -INFINITY;
+        upper[i] = INFINITY;
+    }
+    lower[0] = upper[0] = 2.0;
+    objective[1] = 1.0;
+    if (order == 2)
+    {
+        /* Project [-1, 2; 2, 1] onto PSD2; the fixed prefix is removed by PreFOS. */
+        objective[2] = -2.0 * sqrt(2.0);
+        objective[3] = -1.0;
+        expected[1] = 0.5 * (sqrt(5.0) - 1.0);
+        expected[2] = sqrt(2.0);
+        expected[3] = 0.5 * (sqrt(5.0) + 1.0);
+    }
+    matrix_desc_t Q = {.m = n, .n = n, .fmt = matrix_dense};
+    Q.data.dense.A = q;
+    cone_spec_t cone = {.type = CONE_PSD, .start_idx = 1, .v_dim = order};
+    qp_problem_t *problem = create_qp_problem(objective, &Q, NULL, NULL, NULL, NULL, NULL,
+                                             lower, upper, NULL, 1, &cone, NULL, NULL, 0, NULL);
+    CHECK(problem != NULL);
+    pdhg_parameters_t parameters;
+    set_default_parameters(&parameters);
+    parameters.verbose = 0;
+    parameters.presolve = true;
+    parameters.termination_criteria.eps_optimal_relative = 1e-7;
+    parameters.termination_criteria.eps_feasible_relative = 1e-7;
+    parameters.termination_criteria.iteration_limit = 20000;
+    parameters.termination_criteria.time_sec_limit = 30.0;
+    pdhcg_presolve_info_t *info = pdhcg_presolve(problem, &parameters);
+    CHECK(info != NULL && info->presolve_status == PDHCG_PRESOLVE_STATUS_REDUCED);
+    if (!info->problem_solved_during_presolve)
+        CHECK(info->reduced_problem != NULL && info->reduced_problem->num_variables < n);
+    pdhcg_presolve_info_free(info);
+
+    pdhcg_result_t *result = solve_qp_problem(problem, &parameters);
+    CHECK(result != NULL && result->termination_reason == TERMINATION_REASON_OPTIMAL);
+    CHECK(result->num_variables == n);
+    for (int i = 0; i < n; ++i)
+        CHECK(isfinite(result->primal_solution[i]) && fabs(result->primal_solution[i] - expected[i]) < 2e-5);
+    CHECK(problem->cones.num_cones == 1 && problem->cones.type[0] == CONE_PSD &&
+          problem->cones.v_dim[0] == order && problem->cones.start_idx[0] == 1);
+    CHECK(problem->variable_lower_bound[0] == 2.0 && problem->variable_upper_bound[0] == 2.0);
+    pdhcg_result_free(result);
+    qp_problem_free(problem);
+    return 0;
+}
+
 int main(void)
 {
     if (!pdhcg_presolve_available())
@@ -376,6 +431,10 @@ int main(void)
     printf("diagonal middle matrix...\n");
     fflush(stdout);
     if (test_diagonal_middle_matrix())
+        return 1;
+    printf("small PSD solve with PreFOS and original-coordinate recovery...\n");
+    fflush(stdout);
+    if (test_small_psd_solver(1) || test_small_psd_solver(2))
         return 1;
     printf("PreFOS integration tests passed.\n");
     return 0;
