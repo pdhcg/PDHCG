@@ -16,6 +16,7 @@ limitations under the License.
 */
 
 #include "mps_parser.h"
+#include "parse_number.h"
 #include "pdhcg.h"
 #include "utils.h"
 #include <limits.h>
@@ -919,7 +920,7 @@ static int add_column_entries(MpsParserState *state, int col_idx, char **tokens,
     for (int i = pair_start_index; i + 1 < n_tokens; i += 2)
     {
         const char *row_name = tokens[i];
-        double value = atof(tokens[i + 1]);
+        double value = pdhcg_parse_double(tokens[i + 1], NULL);
 
         if (state->objective_row_name && strcmp(row_name, state->objective_row_name) == 0)
         {
@@ -946,7 +947,7 @@ static int parse_quadobj_section(MpsParserState *state, char **tokens, int n_tok
 
     const char *row_name1 = tokens[0];
     const char *row_name2 = tokens[1];
-    double value = atof(tokens[2]);
+    double value = pdhcg_parse_double(tokens[2], NULL);
 
     if (value == 0.0)
         return 0;
@@ -1035,7 +1036,7 @@ static int parse_qcmatrix_section(MpsParserState *state, char **tokens, int n_to
 
     const char *col_name1 = tokens[0];
     const char *col_name2 = tokens[1];
-    double value = atof(tokens[2]);
+    double value = pdhcg_parse_double(tokens[2], NULL);
     if (value == 0.0)
         return 0;
 
@@ -1068,7 +1069,7 @@ static int parse_rhs_section(MpsParserState *state, char **tokens, int n_tokens)
     for (int i = start; i + 1 < n_tokens; i += 2)
     {
         const char *row_name = tokens[i];
-        double value = atof(tokens[i + 1]);
+        double value = pdhcg_parse_double(tokens[i + 1], NULL);
 
         if (state->objective_row_name && strcmp(row_name, state->objective_row_name) == 0)
         {
@@ -1102,7 +1103,7 @@ static int parse_ranges_section(MpsParserState *state, char **tokens, int n_toke
     for (int i = start; i + 1 < n_tokens; i += 2)
     {
         const char *row_name = tokens[i];
-        double range_val = atof(tokens[i + 1]);
+        double range_val = pdhcg_parse_double(tokens[i + 1], NULL);
         int row_idx = namemap_get(&state->row_map, row_name);
 
         if (row_idx != -1)
@@ -1145,7 +1146,7 @@ static int parse_bounds_section(MpsParserState *state, char **tokens, int n_toke
     if (col_pos >= n_tokens)
         return 0;
     const char *col_name = tokens[col_pos];
-    double value = (col_pos + 1 < n_tokens) ? atof(tokens[col_pos + 1]) : 0.0;
+    double value = (col_pos + 1 < n_tokens) ? pdhcg_parse_double(tokens[col_pos + 1], NULL) : 0.0;
 
     int col_idx = namemap_get(&state->col_map, col_name);
     if (col_idx == -1)
