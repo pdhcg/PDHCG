@@ -363,6 +363,39 @@ static int test_quadratic_constraint_entry_order(void)
     return 0;
 }
 
+static int test_maximize_keeps_quadratic_constraints(void)
+{
+    /* max x subject to x^2 <= 4: only the objective changes sign. */
+    static const char model[] = "NAME MAXQC\n"
+                                "OBJSENSE\n"
+                                "    MAX\n"
+                                "ROWS\n"
+                                " N OBJ\n"
+                                " L C1\n"
+                                "COLUMNS\n"
+                                " X OBJ 1\n"
+                                "RHS\n"
+                                " RHS C1 4\n"
+                                "BOUNDS\n"
+                                " FR BND X\n"
+                                "QCMATRIX C1\n"
+                                " X X 1\n"
+                                "ENDATA\n";
+    const char *path = "test_mps_parser_maxqc_tmp.mps";
+    CHECK(write_model(path, model));
+    qp_problem_t *problem = read_mps_file(path);
+    remove(path);
+    CHECK(problem != NULL);
+    CHECK(check_close(problem->objective_vector[0], -1.0));
+    CHECK(problem->num_quadratic_constraints == 1);
+    CHECK(check_close(problem->quadratic_constraint_values[0], 1.0));
+    qp_problem_t *socp = qcqp_to_socp_qp(problem, CONE_ROTATED_SOC);
+    CHECK(socp != NULL);
+    qp_problem_free(socp);
+    qp_problem_free(problem);
+    return 0;
+}
+
 int main(void)
 {
     CHECK(test_missing_file() == 0);
@@ -374,5 +407,6 @@ int main(void)
     CHECK(test_repeated_qcmatrix_sections(0) == 0);
     CHECK(test_repeated_qcmatrix_sections(1) == 0);
     CHECK(test_quadratic_constraint_entry_order() == 0);
+    CHECK(test_maximize_keeps_quadratic_constraints() == 0);
     return 0;
 }

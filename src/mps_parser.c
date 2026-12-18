@@ -1274,14 +1274,13 @@ static int build_quadratic_constraints(qp_problem_t *prob, const MpsParserState 
     int *rows = (int *)safe_malloc((size_t)nnz * sizeof(int));
     int *cols = (int *)safe_malloc((size_t)nnz * sizeof(int));
     double *values = (double *)safe_malloc((size_t)nnz * sizeof(double));
-    const double sign = state->is_maximize ? -1.0 : 1.0;
     for (int i = 0; i < nnz; ++i)
     {
         int k = by_row[i];
         int position = next[kept_index[entries->constraint[k]]]++;
         rows[position] = entries->rows[k];
         cols[position] = entries->cols[k];
-        values[position] = sign * entries->values[k];
+        values[position] = entries->values[k];
     }
     free(next);
     free(by_row);
