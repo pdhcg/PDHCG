@@ -18,6 +18,7 @@ limitations under the License.
 #include "mps_parser.h"
 #include "pdhcg.h"
 #include "utils.h"
+#include <limits.h>
 #include <math.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -300,11 +301,16 @@ typedef struct
     char type;
 } BufferedRow;
 
+/* QCMATRIX entries of every constraint row, tagged with their constraint. */
 typedef struct
 {
-    int row_idx;
-    CooMatrix coo;
-} QcMatrixAccum;
+    int *constraint;
+    int *rows;
+    int *cols;
+    double *values;
+    size_t nnz;
+    size_t capacity;
+} QcEntries;
 
 typedef struct
 {
@@ -341,12 +347,14 @@ typedef struct
     bool in_integer_block;
     int error_flag;
 
-    QcMatrixAccum *qc_accums;
-    /* Row -> accumulator index + 1; zero means no QCMATRIX seen yet. */
-    int *qc_accum_by_row;
-    size_t num_qc_accums;
-    size_t qc_accums_capacity;
-    int qc_current_accum;
+    QcEntries qc_entries;
+    /* Constraint row of each quadratic constraint, in order of first QCMATRIX. */
+    int *qc_rows;
+    size_t num_qcs;
+    size_t qc_rows_capacity;
+    /* Row -> quadratic constraint index + 1; zero means no QCMATRIX seen yet. */
+    int *qc_by_row;
+    int qc_current;
     bool qc_current_is_obj;
 
 } MpsParserState;
@@ -355,7 +363,6 @@ static int add_coo_entry(CooMatrix *coo, int row, int col, double value)
 {
     if (coo->nnz >= coo->capacity)
     {
-        /* Start small: every QCMATRIX row has its own accumulator. */
         size_t new_capacity = (coo->capacity == 0) ? 8 : coo->capacity * 2;
         coo->row_indices = (int *)safe_realloc(coo->row_indices, new_capacity * sizeof(int));
         coo->col_indices = (int *)safe_realloc(coo->col_indices, new_capacity * sizeof(int));
@@ -367,6 +374,24 @@ static int add_coo_entry(CooMatrix *coo, int row, int col, double value)
     coo->values[coo->nnz] = value;
     coo->nnz++;
     return 0;
+}
+
+static void add_qc_entry(QcEntries *entries, int constraint, int row, int col, double value)
+{
+    if (entries->nnz >= entries->capacity)
+    {
+        size_t new_capacity = (entries->capacity == 0) ? 1024 : entries->capacity * 2;
+        entries->constraint = (int *)safe_realloc(entries->constraint, new_capacity * sizeof(int));
+        entries->rows = (int *)safe_realloc(entries->rows, new_capacity * sizeof(int));
+        entries->cols = (int *)safe_realloc(entries->cols, new_capacity * sizeof(int));
+        entries->values = (double *)safe_realloc(entries->values, new_capacity * sizeof(double));
+        entries->capacity = new_capacity;
+    }
+    entries->constraint[entries->nnz] = constraint;
+    entries->rows[entries->nnz] = row;
+    entries->cols[entries->nnz] = col;
+    entries->values[entries->nnz] = value;
+    entries->nnz++;
 }
 
 static bool ensure_column_capacity(MpsParserState *state)
@@ -415,6 +440,7 @@ static int parse_quadobj_section(MpsParserState *state, char **tokens, int n_tok
 static int open_qcmatrix_row(MpsParserState *state, const char *row_name);
 static int parse_qcmatrix_section(MpsParserState *state, char **tokens, int n_tokens);
 static int coo_to_csr_component(CsrComponent *csr, CooMatrix *coo, size_t num_constraints);
+static int build_quadratic_constraints(qp_problem_t *prob, const MpsParserState *state);
 typedef enum
 {
     SEC_NONE,
@@ -488,7 +514,7 @@ static bool standalone_section_from_name(const char *name, MpsSection *section)
 qp_problem_t *read_mps_file(const char *filename)
 {
     MpsParserState state = {0};
-    state.qc_current_accum = -1;
+    state.qc_current = -1;
     MpsSection current_section = SEC_NONE;
     bool rows_finalized = false;
 
@@ -714,47 +740,11 @@ qp_problem_t *read_mps_file(const char *filename)
     prob->objective_lowrank_matrix->col_ind = NULL;
     prob->objective_lowrank_matrix->val = NULL;
 
-    prob->num_quadratic_constraints = 0;
-    prob->quadratic_constraint_row_indices = NULL;
-    prob->quadratic_constraint_matrices = NULL;
-    prob->quadratic_constraint_matrix_num_nonzeros = NULL;
-    size_t qc_kept = 0;
-    for (size_t i = 0; i < state.num_qc_accums; ++i)
+    if (build_quadratic_constraints(prob, &state) != 0)
     {
-        if (state.qc_accums[i].coo.nnz > 0)
-            qc_kept++;
-    }
-    if (qc_kept > 0)
-    {
-        prob->num_quadratic_constraints = (int)qc_kept;
-        prob->quadratic_constraint_row_indices = (int *)safe_calloc(qc_kept, sizeof(int));
-        prob->quadratic_constraint_matrices = (CsrComponent **)safe_calloc(qc_kept, sizeof(CsrComponent *));
-        prob->quadratic_constraint_matrix_num_nonzeros = (int *)safe_calloc(qc_kept, sizeof(int));
-        size_t k = 0;
-        for (size_t i = 0; i < state.num_qc_accums; ++i)
-        {
-            QcMatrixAccum *acc = &state.qc_accums[i];
-            if (acc->coo.nnz == 0)
-                continue;
-            if (state.is_maximize)
-            {
-                for (size_t j = 0; j < acc->coo.nnz; ++j)
-                    acc->coo.values[j] *= -1.0;
-            }
-            prob->quadratic_constraint_row_indices[k] = acc->row_idx;
-            prob->quadratic_constraint_matrix_num_nonzeros[k] = (int)acc->coo.nnz;
-            CsrComponent *csr = (CsrComponent *)safe_calloc(1, sizeof(CsrComponent));
-            if (coo_to_csr_component(csr, &acc->coo, prob->num_variables) != 0)
-            {
-                fprintf(stderr, "ERROR: Failed to convert QCMATRIX row %d to CSR.\n", acc->row_idx);
-                free(csr);
-                qp_problem_free(prob);
-                free_parser_state(&state);
-                return NULL;
-            }
-            prob->quadratic_constraint_matrices[k] = csr;
-            k++;
-        }
+        qp_problem_free(prob);
+        free_parser_state(&state);
+        return NULL;
     }
 
     free_parser_state(&state);
@@ -980,7 +970,7 @@ static int parse_quadobj_section(MpsParserState *state, char **tokens, int n_tok
 
 static int open_qcmatrix_row(MpsParserState *state, const char *row_name)
 {
-    state->qc_current_accum = -1;
+    state->qc_current = -1;
     state->qc_current_is_obj = false;
 
     if (state->objective_row_name && strcmp(row_name, state->objective_row_name) == 0)
@@ -996,28 +986,24 @@ static int open_qcmatrix_row(MpsParserState *state, const char *row_name)
         return 0;
     }
 
-    if (!state->qc_accum_by_row)
-        state->qc_accum_by_row = (int *)safe_calloc(state->row_map.size, sizeof(int));
-    int existing = state->qc_accum_by_row[row_idx];
+    if (!state->qc_by_row)
+        state->qc_by_row = (int *)safe_calloc(state->row_map.size, sizeof(int));
+    int existing = state->qc_by_row[row_idx];
     if (existing != 0)
     {
-        state->qc_current_accum = existing - 1;
+        state->qc_current = existing - 1;
         return 0;
     }
 
-    if (state->num_qc_accums >= state->qc_accums_capacity)
+    if (state->num_qcs >= state->qc_rows_capacity)
     {
-        size_t new_cap = state->qc_accums_capacity == 0 ? 16 : state->qc_accums_capacity * 2;
-        state->qc_accums = (QcMatrixAccum *)safe_realloc(state->qc_accums, new_cap * sizeof(QcMatrixAccum));
-        memset(state->qc_accums + state->qc_accums_capacity,
-               0,
-               (new_cap - state->qc_accums_capacity) * sizeof(QcMatrixAccum));
-        state->qc_accums_capacity = new_cap;
+        state->qc_rows_capacity = state->qc_rows_capacity == 0 ? 16 : state->qc_rows_capacity * 2;
+        state->qc_rows = (int *)safe_realloc(state->qc_rows, state->qc_rows_capacity * sizeof(int));
     }
-    state->qc_accums[state->num_qc_accums].row_idx = row_idx;
-    state->qc_current_accum = (int)state->num_qc_accums;
-    state->qc_accum_by_row[row_idx] = state->qc_current_accum + 1;
-    state->num_qc_accums++;
+    state->qc_rows[state->num_qcs] = row_idx;
+    state->qc_current = (int)state->num_qcs;
+    state->qc_by_row[row_idx] = state->qc_current + 1;
+    state->num_qcs++;
     return 0;
 }
 
@@ -1025,10 +1011,8 @@ static int parse_qcmatrix_section(MpsParserState *state, char **tokens, int n_to
 {
     if (n_tokens < 3)
         return 0;
-    if (state->qc_current_accum < 0 && !state->qc_current_is_obj)
-    {
+    if (state->qc_current < 0 && !state->qc_current_is_obj)
         return 0;
-    }
 
     const char *col_name1 = tokens[0];
     const char *col_name2 = tokens[1];
@@ -1048,8 +1032,10 @@ static int parse_qcmatrix_section(MpsParserState *state, char **tokens, int n_to
         return 0;
     }
 
-    CooMatrix *coo = state->qc_current_is_obj ? &state->coo_matrix_q : &state->qc_accums[state->qc_current_accum].coo;
-    return add_coo_entry(coo, col_idx1, col_idx2, value);
+    if (state->qc_current_is_obj)
+        return add_coo_entry(&state->coo_matrix_q, col_idx1, col_idx2, value);
+    add_qc_entry(&state->qc_entries, state->qc_current, col_idx1, col_idx2, value);
+    return 0;
 }
 
 static int parse_rhs_section(MpsParserState *state, char **tokens, int n_tokens)
@@ -1236,6 +1222,80 @@ static int coo_to_csr_component(CsrComponent *csr, CooMatrix *coo, size_t num_ro
     return 0;
 }
 
+/* Group QCMATRIX entries by constraint and drop constraints without entries.
+   Each constraint's entries are ordered by row, then by file order. */
+static int build_quadratic_constraints(qp_problem_t *prob, const MpsParserState *state)
+{
+    const QcEntries *entries = &state->qc_entries;
+    if (entries->nnz == 0)
+        return 0;
+    if (entries->nnz > INT_MAX)
+    {
+        fprintf(stderr, "ERROR: QCMATRIX sections have more than %d entries.\n", INT_MAX);
+        return -1;
+    }
+    const int nnz = (int)entries->nnz;
+    const int num_qcs = (int)state->num_qcs;
+    const int n = prob->num_variables;
+
+    /* Number the constraints that have entries, in order of first QCMATRIX. */
+    int *kept_index = (int *)safe_calloc((size_t)num_qcs, sizeof(int));
+    for (int k = 0; k < nnz; ++k)
+        kept_index[entries->constraint[k]] = 1;
+    int kept = 0;
+    for (int q = 0; q < num_qcs; ++q)
+        kept_index[q] = kept_index[q] ? kept++ : -1;
+
+    int *row_indices = (int *)safe_malloc((size_t)kept * sizeof(int));
+    int *offsets = (int *)safe_calloc((size_t)kept + 1, sizeof(int));
+    for (int q = 0; q < num_qcs; ++q)
+    {
+        if (kept_index[q] >= 0)
+            row_indices[kept_index[q]] = state->qc_rows[q];
+    }
+    for (int k = 0; k < nnz; ++k)
+        offsets[kept_index[entries->constraint[k]] + 1]++;
+    for (int q = 0; q < kept; ++q)
+        offsets[q + 1] += offsets[q];
+
+    /* Two stable counting sorts: by row, then by constraint. */
+    int *by_row = (int *)safe_malloc((size_t)nnz * sizeof(int));
+    int *row_next = (int *)safe_calloc((size_t)n + 1, sizeof(int));
+    for (int k = 0; k < nnz; ++k)
+        row_next[entries->rows[k] + 1]++;
+    for (int row = 0; row < n; ++row)
+        row_next[row + 1] += row_next[row];
+    for (int k = 0; k < nnz; ++k)
+        by_row[row_next[entries->rows[k]]++] = k;
+    free(row_next);
+
+    int *next = (int *)safe_malloc((size_t)kept * sizeof(int));
+    memcpy(next, offsets, (size_t)kept * sizeof(int));
+    int *rows = (int *)safe_malloc((size_t)nnz * sizeof(int));
+    int *cols = (int *)safe_malloc((size_t)nnz * sizeof(int));
+    double *values = (double *)safe_malloc((size_t)nnz * sizeof(double));
+    const double sign = state->is_maximize ? -1.0 : 1.0;
+    for (int i = 0; i < nnz; ++i)
+    {
+        int k = by_row[i];
+        int position = next[kept_index[entries->constraint[k]]]++;
+        rows[position] = entries->rows[k];
+        cols[position] = entries->cols[k];
+        values[position] = sign * entries->values[k];
+    }
+    free(next);
+    free(by_row);
+    free(kept_index);
+
+    prob->num_quadratic_constraints = kept;
+    prob->quadratic_constraint_row_indices = row_indices;
+    prob->quadratic_constraint_offsets = offsets;
+    prob->quadratic_constraint_rows = rows;
+    prob->quadratic_constraint_cols = cols;
+    prob->quadratic_constraint_values = values;
+    return 0;
+}
+
 static void free_parser_state(MpsParserState *state)
 {
     if (!state)
@@ -1260,18 +1320,12 @@ static void free_parser_state(MpsParserState *state)
     free(state->coo_matrix_q.row_indices);
     free(state->coo_matrix_q.col_indices);
     free(state->coo_matrix_q.values);
-    free(state->qc_accum_by_row);
-
-    if (state->qc_accums)
-    {
-        for (size_t i = 0; i < state->num_qc_accums; ++i)
-        {
-            free(state->qc_accums[i].coo.row_indices);
-            free(state->qc_accums[i].coo.col_indices);
-            free(state->qc_accums[i].coo.values);
-        }
-        free(state->qc_accums);
-    }
+    free(state->qc_entries.constraint);
+    free(state->qc_entries.rows);
+    free(state->qc_entries.cols);
+    free(state->qc_entries.values);
+    free(state->qc_rows);
+    free(state->qc_by_row);
 
     free(state->constraint_types);
     free(state->objective_coeffs);

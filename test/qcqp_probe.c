@@ -22,7 +22,23 @@ limitations under the License.
 #include <stdio.h>
 #include <stdlib.h>
 
-static int diag_signed_count(const CsrComponent *Q, int n, int *sign_out)
+/* Count one entry of a diagonal matrix with one sign; -1 rejects the matrix. */
+static int add_diag_entry(int row, int col, double val, int *count, int *sign)
+{
+    if (col != row)
+        return -1;
+    if (val == 0.0)
+        return 0;
+    int s = (val > 0.0) ? +1 : -1;
+    if (*sign == 0)
+        *sign = s;
+    else if (*sign != s)
+        return -1;
+    (*count)++;
+    return 0;
+}
+
+static int diag_signed_csr(const CsrComponent *Q, int n, int *sign_out)
 {
     int count = 0;
     int sign = 0;
@@ -32,19 +48,26 @@ static int diag_signed_count(const CsrComponent *Q, int n, int *sign_out)
     {
         for (int k = Q->row_ptr[row]; k < Q->row_ptr[row + 1]; ++k)
         {
-            int col = Q->col_ind[k];
-            double val = Q->val[k];
-            if (col != row)
+            if (add_diag_entry(row, Q->col_ind[k], Q->val[k], &count, &sign) != 0)
                 return -1;
-            if (val == 0.0)
-                continue;
-            int s = (val > 0.0) ? 1 : -1;
-            if (sign == 0)
-                sign = s;
-            else if (sign != s)
-                return -1;
-            count++;
         }
+    }
+    *sign_out = sign;
+    return count;
+}
+
+static int diag_signed_qc(const qp_problem_t *p, int qc, int *sign_out)
+{
+    int count = 0;
+    int sign = 0;
+    for (int k = p->quadratic_constraint_offsets[qc]; k < p->quadratic_constraint_offsets[qc + 1]; ++k)
+    {
+        if (add_diag_entry(p->quadratic_constraint_rows[k],
+                           p->quadratic_constraint_cols[k],
+                           p->quadratic_constraint_values[k],
+                           &count,
+                           &sign) != 0)
+            return -1;
     }
     *sign_out = sign;
     return count;
@@ -67,26 +90,23 @@ static int objective_linear_nnz(const qp_problem_t *p)
 }
 
 static void inspect_qc(const qp_problem_t *p,
-                       const CsrComponent *Q,
-                       int q_nnz,
-                       int row,
-                       int is_epigraph_obj,
+                       int qc,
                        long long *total_v,
                        int *num_pin,
                        int *unsupported_diag,
                        int *unsupported_bound)
 {
-    (void)q_nnz;
     int sign = 0;
-    int k = diag_signed_count(Q, p->num_variables + (is_epigraph_obj ? 1 : 0), &sign);
+    int k = diag_signed_qc(p, qc, &sign);
     if (k < 0)
     {
         (*unsupported_diag)++;
         return;
     }
 
-    double lhs = is_epigraph_obj ? -INFINITY : p->constraint_lower_bound[row];
-    double rhs = is_epigraph_obj ? -p->objective_constant : p->constraint_upper_bound[row];
+    int row = p->quadratic_constraint_row_indices[qc];
+    double lhs = p->constraint_lower_bound[row];
+    double rhs = p->constraint_upper_bound[row];
     if (sign >= 0)
     {
         if (isfinite(lhs) || !isfinite(rhs))
@@ -99,7 +119,7 @@ static void inspect_qc(const qp_problem_t *p,
     }
 
     *total_v += k;
-    if (!is_epigraph_obj && row_nnz(p->constraint_matrix, row) == 0)
+    if (row_nnz(p->constraint_matrix, row) == 0)
         (*num_pin)++;
 }
 
@@ -124,22 +144,14 @@ int main(int argc, char **argv)
     int unsupported_bound = 0;
     for (int i = 0; i < p->num_quadratic_constraints; ++i)
     {
-        inspect_qc(p,
-                   p->quadratic_constraint_matrices[i],
-                   p->quadratic_constraint_matrix_num_nonzeros[i],
-                   p->quadratic_constraint_row_indices[i],
-                   0,
-                   &total_v,
-                   &num_pin,
-                   &unsupported_diag,
-                   &unsupported_bound);
+        inspect_qc(p, i, &total_v, &num_pin, &unsupported_diag, &unsupported_bound);
     }
 
     int add_obj_q = epigraph && p->objective_sparse_matrix_num_nonzeros > 0;
     if (add_obj_q)
     {
         int sign = 0;
-        int k = diag_signed_count(p->objective_sparse_matrix, p->num_variables, &sign);
+        int k = diag_signed_csr(p->objective_sparse_matrix, p->num_variables, &sign);
         if (k < 0)
             unsupported_diag++;
         else

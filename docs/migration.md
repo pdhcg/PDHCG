@@ -1,5 +1,15 @@
 # Migration Guide
 
+## Migrating to 0.4.1
+
+- `qp_problem_t` stores quadratic constraints as one flat entry list instead of
+  one `n x n` CSR matrix per constraint. Replace `quadratic_constraint_matrices`
+  and `quadratic_constraint_matrix_num_nonzeros` with
+  `quadratic_constraint_offsets`, `quadratic_constraint_rows`,
+  `quadratic_constraint_cols` and `quadratic_constraint_values`. Constraint `i`
+  has `quadratic_constraint_offsets[i + 1] - quadratic_constraint_offsets[i]`
+  entries; see [QP Problem](c/types.md#qp-problem).
+
 ## Migrating to 0.4
 
 - CPU and CUDA have independent implementations behind shared device interfaces.

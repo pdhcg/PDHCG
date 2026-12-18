@@ -302,16 +302,62 @@ static int test_repeated_qcmatrix_sections(int compressed)
     CHECK(problem->objective_sparse_matrix_num_nonzeros == 2);
     CHECK(check_close(problem->objective_sparse_matrix->val[0], 2.0));
     CHECK(check_close(problem->objective_sparse_matrix->val[1], 3.0));
+    CHECK(problem->quadratic_constraint_offsets[0] == 0);
     for (int qc = 0; qc < NUM_ROWS; ++qc)
     {
         int row = NUM_ROWS - 1 - qc;
+        int begin = problem->quadratic_constraint_offsets[qc];
         CHECK(problem->quadratic_constraint_row_indices[qc] == row);
-        CHECK(problem->quadratic_constraint_matrix_num_nonzeros[qc] == 2);
-        const CsrComponent *matrix = problem->quadratic_constraint_matrices[qc];
-        CHECK(matrix->row_ptr[0] == 0 && matrix->row_ptr[1] == 1 && matrix->row_ptr[2] == 2);
-        CHECK(matrix->col_ind[0] == 0 && matrix->col_ind[1] == 1);
-        CHECK(check_close(matrix->val[0], (double)(row + 1)));
-        CHECK(check_close(matrix->val[1], 2.0 * (row + 1)));
+        CHECK(begin == 2 * qc && problem->quadratic_constraint_offsets[qc + 1] == begin + 2);
+        CHECK(problem->quadratic_constraint_rows[begin] == 0 && problem->quadratic_constraint_cols[begin] == 0);
+        CHECK(problem->quadratic_constraint_rows[begin + 1] == 1 && problem->quadratic_constraint_cols[begin + 1] == 1);
+        CHECK(check_close(problem->quadratic_constraint_values[begin], (double)(row + 1)));
+        CHECK(check_close(problem->quadratic_constraint_values[begin + 1], 2.0 * (row + 1)));
+    }
+    qp_problem_free(problem);
+    return 0;
+}
+
+static int test_quadratic_constraint_entry_order(void)
+{
+    /* C1 lists its entries out of row order and C2 has only a zero entry. */
+    static const char model[] = "NAME QCORDER\n"
+                                "ROWS\n"
+                                " N OBJ\n"
+                                " L C1\n"
+                                " L C2\n"
+                                " L C3\n"
+                                "COLUMNS\n"
+                                " X OBJ 1 C1 1\n"
+                                " Y OBJ 1 C3 1\n"
+                                "RHS\n"
+                                " RHS C1 1 C3 1\n"
+                                "QCMATRIX C3\n"
+                                " Y Y 5\n"
+                                "QCMATRIX C1\n"
+                                " Y X 1\n"
+                                " X Y 2\n"
+                                " X X 3\n"
+                                " Y Y 4\n"
+                                "QCMATRIX C2\n"
+                                " X X 0\n"
+                                "ENDATA\n";
+    const char *path = "test_mps_parser_qcorder_tmp.mps";
+    CHECK(write_model(path, model));
+    qp_problem_t *problem = read_mps_file(path);
+    remove(path);
+    CHECK(problem != NULL);
+    CHECK(problem->num_quadratic_constraints == 2);
+    CHECK(problem->quadratic_constraint_row_indices[0] == 2 && problem->quadratic_constraint_row_indices[1] == 0);
+    const int *offsets = problem->quadratic_constraint_offsets;
+    CHECK(offsets[0] == 0 && offsets[1] == 1 && offsets[2] == 5);
+    const int rows[] = {1, 0, 0, 1, 1}, cols[] = {1, 1, 0, 0, 1};
+    const double values[] = {5, 2, 3, 1, 4};
+    for (int k = 0; k < 5; ++k)
+    {
+        CHECK(problem->quadratic_constraint_rows[k] == rows[k]);
+        CHECK(problem->quadratic_constraint_cols[k] == cols[k]);
+        CHECK(check_close(problem->quadratic_constraint_values[k], values[k]));
     }
     qp_problem_free(problem);
     return 0;
@@ -327,5 +373,6 @@ int main(void)
     CHECK(test_optional_and_unsupported_sections() == 0);
     CHECK(test_repeated_qcmatrix_sections(0) == 0);
     CHECK(test_repeated_qcmatrix_sections(1) == 0);
+    CHECK(test_quadratic_constraint_entry_order() == 0);
     return 0;
 }

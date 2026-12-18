@@ -68,28 +68,6 @@ static int32_t one_if_nonnull(const void *p)
     return p ? 1 : 0;
 }
 
-static CsrComponent *copy_csr_with_rows(const CsrComponent *src, int old_rows, int new_rows, int nnz, double scale)
-{
-    CsrComponent *dst = (CsrComponent *)xcalloc(1, sizeof(CsrComponent));
-    dst->row_ptr = (int *)xcalloc((size_t)new_rows + 1, sizeof(int));
-    if (src && src->row_ptr)
-    {
-        memcpy(dst->row_ptr, src->row_ptr, ((size_t)old_rows + 1) * sizeof(int));
-        int last = src->row_ptr[old_rows];
-        for (int r = old_rows + 1; r <= new_rows; ++r)
-            dst->row_ptr[r] = last;
-    }
-    if (nnz > 0)
-    {
-        dst->col_ind = (int *)xmalloc((size_t)nnz * sizeof(int));
-        dst->val = (double *)xmalloc((size_t)nnz * sizeof(double));
-        memcpy(dst->col_ind, src->col_ind, (size_t)nnz * sizeof(int));
-        for (int i = 0; i < nnz; ++i)
-            dst->val[i] = scale * src->val[i];
-    }
-    return dst;
-}
-
 static qp_problem_t *epigraph_objective_q_to_qc(const qp_problem_t *orig)
 {
     if (!orig)
@@ -174,26 +152,41 @@ static qp_problem_t *epigraph_objective_q_to_qc(const qp_problem_t *orig)
     out->objective_lowrank_matrix->row_ptr = (int *)xcalloc(1, sizeof(int));
     out->objective_lowrank_middle_matrix = NULL;
 
+    /* Keep the existing quadratic constraints and append 0.5 * Q as the epigraph row. */
     const int k_old = orig->num_quadratic_constraints;
     const int k_new = k_old + 1;
+    const int qc_nnz_old = k_old > 0 ? orig->quadratic_constraint_offsets[k_old] : 0;
+    const int qc_nnz_new = qc_nnz_old + orig->objective_sparse_matrix_num_nonzeros;
     out->num_quadratic_constraints = k_new;
     out->quadratic_constraint_row_indices = (int *)xcalloc((size_t)k_new, sizeof(int));
-    out->quadratic_constraint_matrices = (CsrComponent **)xcalloc((size_t)k_new, sizeof(CsrComponent *));
-    out->quadratic_constraint_matrix_num_nonzeros = (int *)xcalloc((size_t)k_new, sizeof(int));
-    for (int k = 0; k < k_old; ++k)
+    out->quadratic_constraint_offsets = (int *)xcalloc((size_t)k_new + 1, sizeof(int));
+    out->quadratic_constraint_rows = (int *)xmalloc((size_t)qc_nnz_new * sizeof(int));
+    out->quadratic_constraint_cols = (int *)xmalloc((size_t)qc_nnz_new * sizeof(int));
+    out->quadratic_constraint_values = (double *)xmalloc((size_t)qc_nnz_new * sizeof(double));
+    if (k_old > 0)
     {
-        out->quadratic_constraint_row_indices[k] = orig->quadratic_constraint_row_indices[k];
-        out->quadratic_constraint_matrix_num_nonzeros[k] = orig->quadratic_constraint_matrix_num_nonzeros[k];
-        out->quadratic_constraint_matrices[k] = copy_csr_with_rows(orig->quadratic_constraint_matrices[k],
-                                                                   n_old,
-                                                                   n_new,
-                                                                   orig->quadratic_constraint_matrix_num_nonzeros[k],
-                                                                   1.0);
+        memcpy(out->quadratic_constraint_row_indices,
+               orig->quadratic_constraint_row_indices,
+               (size_t)k_old * sizeof(int));
+        memcpy(out->quadratic_constraint_offsets, orig->quadratic_constraint_offsets, ((size_t)k_old + 1) * sizeof(int));
+        memcpy(out->quadratic_constraint_rows, orig->quadratic_constraint_rows, (size_t)qc_nnz_old * sizeof(int));
+        memcpy(out->quadratic_constraint_cols, orig->quadratic_constraint_cols, (size_t)qc_nnz_old * sizeof(int));
+        memcpy(out->quadratic_constraint_values, orig->quadratic_constraint_values, (size_t)qc_nnz_old * sizeof(double));
     }
     out->quadratic_constraint_row_indices[k_old] = m_old;
-    out->quadratic_constraint_matrix_num_nonzeros[k_old] = orig->objective_sparse_matrix_num_nonzeros;
-    out->quadratic_constraint_matrices[k_old] = copy_csr_with_rows(
-        orig->objective_sparse_matrix, n_old, n_new, orig->objective_sparse_matrix_num_nonzeros, 0.5);
+    const CsrComponent *Q = orig->objective_sparse_matrix;
+    int dst_q = qc_nnz_old;
+    for (int row = 0; row < n_old; ++row)
+    {
+        for (int k = Q->row_ptr[row]; k < Q->row_ptr[row + 1]; ++k)
+        {
+            out->quadratic_constraint_rows[dst_q] = row;
+            out->quadratic_constraint_cols[dst_q] = Q->col_ind[k];
+            out->quadratic_constraint_values[dst_q] = 0.5 * Q->val[k];
+            dst_q++;
+        }
+    }
+    out->quadratic_constraint_offsets[k_new] = dst_q;
 
     out->cones.num_cones = 0;
     out->cones.start_idx = NULL;

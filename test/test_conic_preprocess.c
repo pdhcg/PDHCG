@@ -295,7 +295,7 @@ static void check_permutations(void)
 static void check_qcqp_retains_cones(const pdhg_parameters_t *params, int pin)
 {
     enum { N = 6 };
-    double c[N] = {0}, a[N] = {0}, q[N * N] = {0};
+    double c[N] = {0}, a[N] = {0};
     double x[] = {2, 0.5, 1, 0.4, 2, 3}, y = 0.125;
     double lower = -INFINITY, upper = 4;
     if (!pin)
@@ -313,18 +313,13 @@ static void check_qcqp_retains_cones(const pdhg_parameters_t *params, int pin)
     set_start_values(original, x, &y);
     original->num_quadratic_constraints = 1;
     original->quadratic_constraint_row_indices = calloc(1, sizeof(int));
-    original->quadratic_constraint_matrix_num_nonzeros = malloc(sizeof(int));
-    original->quadratic_constraint_matrix_num_nonzeros[0] = 1;
-    original->quadratic_constraint_matrices = malloc(sizeof(CsrComponent *));
-    CsrComponent *qc = calloc(1, sizeof(*qc));
-    original->quadratic_constraint_matrices[0] = qc;
-    qc->row_ptr = calloc(N + 1, sizeof(int));
-    qc->col_ind = calloc(1, sizeof(int));
-    qc->val = malloc(sizeof(double));
-    qc->val[0] = 1;
-    for (int i = 1; i <= N; ++i)
-        qc->row_ptr[i] = 1;
-    q[0] = 1;
+    original->quadratic_constraint_offsets = malloc(2 * sizeof(int));
+    original->quadratic_constraint_offsets[0] = 0;
+    original->quadratic_constraint_offsets[1] = 1;
+    original->quadratic_constraint_rows = calloc(1, sizeof(int));
+    original->quadratic_constraint_cols = calloc(1, sizeof(int));
+    original->quadratic_constraint_values = malloc(sizeof(double));
+    original->quadratic_constraint_values[0] = 1;
     qp_problem_t *reformulated = qcqp_to_socp_qp(original, params->default_cone_type);
     check(reformulated != NULL, "QCQP reformulation preserves existing cones");
     if (!reformulated)
@@ -392,7 +387,10 @@ static void check_qcqp_retains_cones(const pdhg_parameters_t *params, int pin)
           original->cones.type[0] == CONE_PSD && original->cones.is_fixed[3] &&
           original->primal_start[0] == x[0] && original->dual_start[0] == y,
           "QCQP preprocessing does not mutate the source");
-    check_matrix(original->quadratic_constraint_matrices[0], N, N, q, NULL, NULL);
+    check(original->num_quadratic_constraints == 1 && original->quadratic_constraint_offsets[1] == 1 &&
+          original->quadratic_constraint_rows[0] == 0 && original->quadratic_constraint_cols[0] == 0 &&
+          original->quadratic_constraint_values[0] == 1,
+          "QCQP preprocessing keeps the source quadratic constraint");
     qp_problem_free(original);
 }
 
