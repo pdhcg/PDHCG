@@ -38,11 +38,40 @@ static int small_psd_order(const qp_problem_t *problem)
     return order;
 }
 
+/* A scalar PSD slot becomes the bound [max(lb, 0), ub]; an empty interval would
+   pin the box projection outside ub, so reject it before solving. */
+static bool scalar_psd_bounds_consistent(const qp_problem_t *problem)
+{
+    const cone_blocks_t *blocks[] = {&problem->cones, &problem->affine_cones};
+    const double *lower[] = {problem->variable_lower_bound, problem->constraint_lower_bound};
+    const double *upper[] = {problem->variable_upper_bound, problem->constraint_upper_bound};
+    for (int side = 0; side < 2; ++side)
+        for (int cone = 0; cone < blocks[side]->num_cones; ++cone)
+        {
+            if (blocks[side]->type[cone] != CONE_PSD || blocks[side]->v_dim[cone] != 1)
+                continue;
+            int index = blocks[side]->start_idx[cone];
+            if (fmax(lower[side][index], 0.0) > upper[side][index])
+            {
+                fprintf(stderr,
+                        "Error: scalar PSD %s %d needs %g <= x <= %g; the problem is infeasible.\n",
+                        side == 0 ? "variable" : "row",
+                        index,
+                        fmax(lower[side][index], 0.0),
+                        upper[side][index]);
+                return false;
+            }
+        }
+    return true;
+}
+
 qp_problem_t *preprocess_conic_problem(const qp_problem_t *source)
 {
     if (!source)
         return NULL;
     int order = small_psd_order(source);
+    if (order > 0 && !scalar_psd_bounds_consistent(source))
+        return NULL;
     qp_problem_t *problem;
     if (order == 2)
         problem = deepcopy_problem(source);

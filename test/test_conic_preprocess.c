@@ -118,6 +118,40 @@ static void check_scalar_and_noop(void)
     qp_problem_free(original);
 }
 
+/* x >= 0 from a scalar PSD block and ub < 0 leave no feasible point. */
+static void check_empty_scalar_psd_bounds(const pdhg_parameters_t *params)
+{
+    double c[] = {1}, one[] = {1}, lower[] = {-INFINITY}, upper[] = {-1};
+    matrix_desc_t unit = {.m = 1, .n = 1, .fmt = matrix_dense, .data.dense.A = one};
+    cone_spec_t scalar = {.type = CONE_PSD, .start_idx = 0, .v_dim = 1};
+    qp_problem_t *problem = create_qp_problem(c, &unit, NULL, NULL, NULL, NULL, NULL, lower, upper,
+                                              NULL, 1, &scalar, NULL, NULL, 0, NULL);
+    check(problem != NULL, "create scalar PSD variable with ub < 0");
+    if (!problem)
+        return;
+    check(preprocess_conic_problem(problem) == NULL, "scalar PSD variable with ub < 0 is rejected");
+    pdhcg_result_t *result = solve_qp_problem(problem, params);
+    check(result == NULL, "solver reports no point for x >= 0, x <= -1");
+    if (result)
+        pdhcg_result_free(result);
+    problem->variable_upper_bound[0] = 0;
+    qp_problem_t *working = preprocess_conic_problem(problem);
+    check(working && working != problem && working->variable_lower_bound[0] == 0 &&
+              working->variable_upper_bound[0] == 0,
+          "scalar PSD variable may still be pinned at zero");
+    free_preprocessed_conic_problem(working, problem);
+    qp_problem_free(problem);
+
+    problem = create_qp_problem(c, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+                                NULL, 0, NULL, &unit, NULL, 1, &scalar);
+    check(problem != NULL, "create affine scalar PSD row");
+    if (!problem)
+        return;
+    problem->constraint_upper_bound[0] = -1;
+    check(preprocess_conic_problem(problem) == NULL, "affine scalar PSD row with ub < 0 is rejected");
+    qp_problem_free(problem);
+}
+
 static void check_permutations(void)
 {
     enum { N = 14, M = 8 };
@@ -437,6 +471,7 @@ int main(void)
     params.termination_criteria.time_sec_limit = 20;
     params.termination_evaluation_frequency = 20;
     check_scalar_and_noop();
+    check_empty_scalar_psd_bounds(&params);
     check_permutations();
     check_qcqp_retains_cones(&params, 0);
     check_qcqp_retains_cones(&params, 1);
