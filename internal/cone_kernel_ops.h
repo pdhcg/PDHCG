@@ -23,14 +23,18 @@ extern "C"
 {
 #endif
 
+    /* Reflection and current_primal may be NULL for projection-only calls. */
     typedef void (*cone_proj_launcher_t)(double *primal,
+                                         double *reflected_primal,
+                                         const double *current_primal,
                                          const double *variable_rescaling,
                                          double *workspace,
                                          const int *start_idx,
                                          const int *v_dim,
                                          const double *power_alpha,
                                          const char *is_fixed,
-                                         int count);
+                                         int count,
+                                         void *stream);
 
     typedef void (*cone_dual_res_launcher_t)(double *dual_residual,
                                              double *complementarity_residual,
@@ -45,18 +49,20 @@ extern "C"
                                              const char *is_fixed,
                                              int count);
 
+    /* Reflection and current_primal may be NULL for projection-only calls. */
     typedef void (*cone_proj_diag_q_launcher_t)(double *pdhg_primal,
                                                 double *reflected_primal,
                                                 const double *current_primal,
                                                 const double *variable_rescaling,
                                                 const double *q_diag,
-                                                double tau,
+                                                const double *primal_step_size,
                                                 double *workspace,
                                                 const int *start_idx,
                                                 const int *v_dim,
                                                 const double *power_alpha,
                                                 const char *is_fixed,
-                                                int count);
+                                                int count,
+                                                void *stream);
 
     typedef struct
     {
@@ -96,13 +102,6 @@ extern "C"
                                                  const char *is_fixed,
                                                  int count);
 
-    void launch_cone_reflection(cone_proj_method_t method,
-                                double *reflected_primal,
-                                const double *pdhg_primal,
-                                const double *current_primal,
-                                const int *start_idx,
-                                const int *v_dim,
-                                int count);
 
     void launch_cone_dual_slack(cone_proj_method_t method,
                                 double *dual_slack,

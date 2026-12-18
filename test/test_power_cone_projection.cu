@@ -58,7 +58,15 @@ static int check_free_projection_kkt(
     double normalized_input_bound = power_bound(normalized_input_x, normalized_input_y, alpha);
     if (normalized_input_x >= 0.0 && normalized_input_y >= 0.0 &&
         fabs(normalized_input_z) <= normalized_input_bound * (1.0 + 64.0 * DBL_EPSILON))
+    {
+        for (int i = 0; i < 3; ++i)
+            if (!isfinite(projected[i]) || fabs(projected[i] / point_scale - input[i] / point_scale) > 1e-12)
+            {
+                fprintf(stderr, "%s: projection changed feasible input at coordinate %d\n", name, i);
+                return 0;
+            }
         return 1;
+    }
 
     double polar[3];
     double polar_scale = 0.0;
@@ -137,7 +145,8 @@ static int run_case(const char *name,
                     const double weights[3],
                     const char fixed[3],
                     const double expected[3],
-                    double tolerance)
+                    double tolerance,
+                    bool relative = false)
 {
     double scaled_input[3];
     double scale[3];
@@ -194,7 +203,8 @@ static int run_case(const char *name,
         cuda_ok(cudaMemcpy(&actual_violation, d_violation, sizeof(double), cudaMemcpyDeviceToHost), "copy violation");
     input_bound = power_bound(input[0], input[1], alpha);
     expected_violation = fmax(0.0, fmax(-input[0], fmax(-input[1], fabs(input[2]) - input_bound)));
-    if (!ok || fabs(actual_violation - expected_violation) > 1e-12 * (1.0 + expected_violation))
+    if (!ok || !isfinite(actual_violation) ||
+        fabs(actual_violation - expected_violation) > 1e-12 * (1.0 + expected_violation))
     {
         fprintf(
             stderr, "%s: membership violation is %.17g, expected %.17g\n", name, actual_violation, expected_violation);
@@ -202,7 +212,7 @@ static int run_case(const char *name,
         goto cleanup;
     }
 
-    project_power_cone_kernel<<<1, 1>>>(d_point, d_scale, d_warm, d_start, d_dim, d_alpha, d_fixed, 1);
+    project_power_cone_kernel<<<1, 1>>>(d_point, NULL, NULL, d_scale, d_warm, d_start, d_dim, d_alpha, d_fixed, 1);
     ok = cuda_ok(cudaGetLastError(), "project_power_cone_kernel launch") &&
         cuda_ok(cudaDeviceSynchronize(), "project_power_cone_kernel sync") &&
         cuda_ok(cudaMemcpy(scaled_input, d_point, 3 * sizeof(double), cudaMemcpyDeviceToHost), "copy result");
@@ -213,14 +223,15 @@ static int run_case(const char *name,
     {
         actual[i] = scaled_input[i] / scale[i];
         double error = expected ? fabs(actual[i] - expected[i]) : 0.0;
-        if (expected && error > tolerance * (1.0 + fabs(expected[i])))
+        double error_scale = expected ? (relative ? fmax(fabs(expected[i]), DBL_MIN) : 1.0 + fabs(expected[i])) : 1.0;
+        if (!isfinite(actual[i]) || (expected && error > tolerance * error_scale))
         {
             fprintf(stderr,
                     "%s: coordinate %d is %.17g, expected %.17g (error %.3e)\n",
                     name,
                     i,
                     actual[i],
-                    expected[i],
+                    expected ? expected[i] : NAN,
                     error);
             ok = 0;
         }
@@ -283,6 +294,37 @@ static int run_random_free_projection_cases(void)
         snprintf(name, sizeof(name), "random-free-%d", case_idx);
         passed &= run_case(name, alpha, input, weights, free_slots, NULL, 0.0);
     }
+    return passed;
+}
+
+static int run_tiny_root_cases(void)
+{
+    static const char free_slots[3] = {0, 0, 0};
+    static const double unit_weights[3] = {1.0, 1.0, 1.0};
+    static const double scales[] = {1e-120, 1.0, 1e120};
+    int passed = 1;
+    for (int reverse = 0; reverse < 2; ++reverse)
+        for (int scale_index = 0; scale_index < 3; ++scale_index)
+        {
+            double alpha = reverse ? 0.01 : 0.99;
+            double point[3] = {reverse ? 1.0 : 1e-100, reverse ? 1e-100 : 1.0, 0.0};
+            point[2] = exp(alpha * log(point[0]) + (1.0 - alpha) * log(point[1]));
+            /* A boundary point plus a positive outward normal has this exact
+               projection. Check tiny coordinates relatively, not against 1. */
+            double input[3] = {
+                point[0] - 0.5 * alpha * point[2] / point[0],
+                point[1] - 0.5 * (1.0 - alpha) * point[2] / point[1],
+                point[2] + 0.5,
+            };
+            for (int i = 0; i < 3; ++i)
+            {
+                point[i] *= scales[scale_index];
+                input[i] *= scales[scale_index];
+            }
+            char name[64];
+            snprintf(name, sizeof(name), "tiny-root-%d-%d", reverse, scale_index);
+            passed &= run_case(name, alpha, input, unit_weights, free_slots, point, 2e-10, true);
+        }
     return passed;
 }
 
@@ -419,6 +461,7 @@ int main(void)
         passed &= run_case("fixed-all", 0.3, input, unit_weights, fixed_all, expected, 1e-12);
     }
     passed &= run_random_free_projection_cases();
+    passed &= run_tiny_root_cases();
 
     return passed ? 0 : 1;
 }

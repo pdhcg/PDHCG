@@ -15,10 +15,14 @@ limitations under the License.
 */
 
 #include "device_linearized.h"
+#include "cone_dispatch.h"
 #include "pdhg_core_op.h"
+#include "preprocess.h"
 #include "solver_state.h"
 
+#include <float.h>
 #include <math.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -176,9 +180,16 @@ static pdhg_solver_state_t *make_state(qp_problem_t *problem, const pdhg_paramet
     qp_problem_t *device_problem = convert_problem_to_device(problem, NULL);
     pdhg_solver_state_t *state = initialize_solver_state(params, problem, device_problem, NULL);
     free_device_problem(device_problem);
-    check(state->inner_solver->mode == INNER_SOLVER_LINEARIZED, "inner solver selects linearized primal updates");
+    quad_obj_type_t quadratic = state->quadratic_objective_term->quad_obj_type;
+    inner_solver_mode_t expected = quadratic == PDHCG_NON_Q ||
+        (quadratic == PDHCG_DIAG_Q && !state->cones.psd) ? INNER_SOLVER_DIRECT : INNER_SOLVER_LINEARIZED;
+    check(state->inner_solver->mode == expected, "inner solver selects the expected primal update");
     check((state->inner_solver->linearized_context != NULL) == (strcmp(pdhcg_device_name(), "cuda") == 0),
           "inner solver initializes the device's linearized context");
+    if (strcmp(pdhcg_device_name(), "cuda") == 0)
+        check((uintptr_t)state->current_primal_solution % 16 == 0 &&
+              (state->num_constraints == 0 || (uintptr_t)state->current_dual_solution % 16 == 0),
+              "CUDA primal and dual SpMV inputs are 16-byte aligned, including odd variable counts");
     state->step_size = 0.13;
     state->primal_weight = 1.3;
     state->quadratic_objective_term->norm = 6.0;
@@ -211,24 +222,32 @@ static void expected_first_step(const qp_problem_t *problem,
     download(y0, state->initial_dual_solution, m);
     const CsrComponent *Q = problem->objective_sparse_matrix;
     const CsrComponent *A = problem->constraint_matrix;
+    bool direct = state->inner_solver->mode == INNER_SOLVER_DIRECT;
     for (int i = 0; i < n; ++i)
     {
         gradient[i] = problem->objective_vector[i];
-        for (int k = Q->row_ptr[i]; k < Q->row_ptr[i + 1]; ++k)
-            gradient[i] += Q->val[k] * x[Q->col_ind[k]];
+        if (!direct && Q)
+            for (int k = Q->row_ptr[i]; k < Q->row_ptr[i + 1]; ++k)
+                gradient[i] += Q->val[k] * x[Q->col_ind[k]];
     }
     for (int i = 0; i < m; ++i)
         for (int k = A->row_ptr[i]; k < A->row_ptr[i + 1]; ++k)
             gradient[A->col_ind[k]] -= A->val[k] * y[i];
     /* The solver inflates the estimated spectral norm by its 0.998 safety factor. */
-    double alpha = 1.0 / (state->quadratic_objective_term->norm / 0.998 +
-                          state->primal_weight / state->step_size);
+    double alpha = direct ? state->step_size / state->primal_weight :
+        1.0 / (state->quadratic_objective_term->norm / 0.998 + state->primal_weight / state->step_size);
     double sigma = state->step_size * state->primal_weight;
     double weight = (double)(state->inner_count + 1) / (state->inner_count + 2);
     for (int i = 0; i < n; ++i)
     {
+        double diagonal = 0.0;
+        if (direct && Q)
+            for (int k = Q->row_ptr[i]; k < Q->row_ptr[i + 1]; ++k)
+                if (Q->col_ind[k] == i)
+                    diagonal += Q->val[k];
+        double point = (x[i] - alpha * gradient[i]) / (1.0 + alpha * diagonal);
         double candidate = fmax(problem->variable_lower_bound[i],
-                                fmin(x[i] - alpha * gradient[i], problem->variable_upper_bound[i]));
+                                fmin(point, problem->variable_upper_bound[i]));
         reflected_x[i] = 2.0 * candidate - x[i];
         next_x[i] = weight * (rho * reflected_x[i] + (1.0 - rho) * x[i]) + (1.0 - weight) * x0[i];
     }
@@ -781,8 +800,8 @@ static void check_inner_solver_modes(void)
         {"non-diagonal Q + PSD", sparse, {.type = CONE_PSD, .v_dim = 2},
          {INNER_SOLVER_INNER_LOOP, INNER_SOLVER_LINEARIZED}}};
 
-    /* Exercise the actual state initialization, including which workspaces
-       are allocated, rather than checking the mode selector in isolation. */
+    /* Initialize raw cone models to retain PSD eigensolver dispatch coverage;
+       host PSD-to-RSOC conversion is tested separately. */
     for (size_t case_index = 0; case_index < sizeof(cases) / sizeof(cases[0]); ++case_index)
     {
         Q.data.dense.A = cases[case_index].quadratic;
@@ -810,6 +829,9 @@ static void check_inner_solver_modes(void)
                   (state->inner_solver->primal_buffer != NULL) == inner &&
                   (state->cones.bb_primal_snapshot != NULL) == inner,
                   "only inner-loop updates allocate BB workspaces");
+            if (!inner && cases[case_index].cone.type == CONE_PSD && strcmp(pdhcg_device_name(), "cuda") == 0)
+                check(state->inner_solver->linearized_context && !state->inner_solver->linearized_context->graph,
+                      "PSD updates retain the fused context without a CUDA graph");
             pdhg_solver_state_free(state);
         }
         qp_problem_free(problem);
@@ -849,23 +871,183 @@ static void check_diagonal_psd_step(void)
     pdhg_parameters_t params;
     parameters_without_scaling(&params);
     params.reflection_coefficient = 0.7;
+    bool cuda = strcmp(pdhcg_device_name(), "cuda") == 0;
+    for (int fused = 0; fused < (cuda ? 2 : 1); ++fused)
+    {
+        qp_problem_t *device_problem = convert_problem_to_device(problem, NULL);
+        pdhg_solver_state_t *state = initialize_solver_state(&params, problem, device_problem, NULL);
+        free_device_problem(device_problem);
+        linearized_context_t *context = state->inner_solver->linearized_context;
+        if (!fused)
+            state->inner_solver->linearized_context = NULL;
+        check(state->quadratic_objective_term->quad_obj_type == PDHCG_DIAG_Q,
+              "PSD step retains a diagonal quadratic representation");
+        check(state->inner_solver->mode == INNER_SOLVER_LINEARIZED,
+              "diagonal-Q PSD variables select linearized projection");
+        state->step_size = 0.2;
+        state->primal_weight = 1.6;
+        sync_step_sizes_to_device(state);
+        pdhg_iterations(state, &params, 1);
+        if (cuda)
+            check(context && !context->graph,
+                  "diagonal-Q PSD step does not capture a CUDA graph");
+        check_vector("diagonal-Q PSD candidate", state->pdhg_primal_solution, expected, 3);
+        check_vector("diagonal-Q PSD reflection", state->reflected_primal_solution, reflected, 3);
+        check_vector("diagonal-Q PSD Halpern iterate", state->current_primal_solution, current, 3);
+        check(state->inner_solver->total_count == 0, "diagonal-Q PSD step performs no inner iterations");
+        state->inner_solver->linearized_context = context;
+        pdhg_solver_state_free(state);
+    }
+    qp_problem_free(problem);
+}
+
+static void check_nonconvex_diagonal_soc_step(void)
+{
+    const double q[] = {-1.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 3.0};
+    const double zero[] = {0.0, 0.0, 0.0};
+    const double expected[] = {1.0, 0.0, 1.0};
+    const double normal[] = {1.0, 0.0, -1.0};
+    const double reflected[] = {2.0, 0.0, 2.0};
+    const int rows[] = {0};
+    matrix_desc_t A = {.m = 0, .n = 3, .fmt = matrix_csr};
+    A.data.csr.row_ptr = rows;
+    matrix_desc_t Q = {.m = 3, .n = 3, .fmt = matrix_dense};
+    Q.data.dense.A = q;
+    cone_spec_t cone = {.type = CONE_STANDARD_SOC, .v_dim = 1};
+    qp_problem_t *problem = create_qp_problem(zero, &Q, NULL, NULL, &A, NULL, NULL,
+                                             NULL, NULL, NULL, 1, &cone, NULL, NULL, 0, NULL);
+    check(problem != NULL, "nonconvex diagonal-Q SOC step problem construction");
+    if (!problem)
+        return;
+    pdhg_parameters_t params;
+    parameters_without_scaling(&params);
     qp_problem_t *device_problem = convert_problem_to_device(problem, NULL);
     pdhg_solver_state_t *state = initialize_solver_state(&params, problem, device_problem, NULL);
     free_device_problem(device_problem);
-    check(state->quadratic_objective_term->quad_obj_type == PDHCG_DIAG_Q,
-          "PSD step retains a diagonal quadratic representation");
-    check(state->inner_solver->mode == INNER_SOLVER_LINEARIZED,
-          "diagonal-Q PSD variables select linearized projection");
-    state->step_size = 0.2;
-    state->primal_weight = 1.6;
-    sync_step_sizes_to_device(state);
-    pdhg_iterations(state, &params, 1);
-    check_vector("diagonal-Q PSD candidate", state->pdhg_primal_solution, expected, 3);
-    check_vector("diagonal-Q PSD reflection", state->reflected_primal_solution, reflected, 3);
-    check_vector("diagonal-Q PSD Halpern iterate", state->current_primal_solution, current, 3);
-    check(state->inner_solver->total_count == 0, "diagonal-Q PSD step performs no inner iterations");
+    check(state->inner_solver->mode == INNER_SOLVER_DIRECT && !state->inner_solver->linearized_context,
+          "nonconvex diagonal Q initializes ordinary direct execution");
+    check(fabs(state->quadratic_objective_term->nonconvexity + 1.0) < 2e-10,
+          "diagonal Q retains its negative minimum eigenvalue");
+    check(state->d_primal_step_size != NULL, "ordinary direct execution allocates the device primal step");
+    if (state->d_primal_step_size)
+    {
+        const double steps[] = {0.2, 4.0};
+        const double effective_steps[] = {0.0101, 0.02};
+        upload(state->current_primal_solution, zero, 3);
+        state->primal_weight = 2.0;
+        for (int step = 0; step < 2; ++step)
+        {
+            double tau = effective_steps[step], objective[3];
+            /* p=(1,0,1) is on the SOC boundary. With W=I+tau*Q,
+               W*(r-p)=0.5*(1,0,-1) certifies its weighted projection. */
+            for (int i = 0; i < 3; ++i)
+                objective[i] = -((1.0 + tau * q[3 * i + i]) * expected[i] + 0.5 * normal[i]) / tau;
+            upload(state->objective_vector, objective, 3);
+            state->step_size = steps[step];
+            sync_step_sizes_to_device(state);
+            check_vector("nonconvex effective device step", state->d_primal_step_size, &tau, 1);
+            pdhg_update(state);
+            check_vector("nonconvex diagonal-Q SOC candidate", state->pdhg_primal_solution, expected, 3);
+            check_vector("nonconvex diagonal-Q SOC reflection", state->reflected_primal_solution, reflected, 3);
+        }
+    }
     pdhg_solver_state_free(state);
     qp_problem_free(problem);
+}
+
+static void check_scalar_psd_bounds(bool finite_bounds)
+{
+    const double q[] = {2, 0, 0, 0, 3, 0, 0, 0, 4}, c[] = {1, 0.3, 1};
+    const double f[] = {1, 1, 0, 0, 1, 1}, offset[] = {0.4, -0.3};
+    const double lower[] = {-0.4, -0.7, 0.25}, upper[] = {1.4, 1.5, 2};
+    const double row_lower[] = {finite_bounds ? 0.2 : -INFINITY, finite_bounds ? -0.7 : -INFINITY};
+    const double row_upper[] = {finite_bounds ? 0.8 : INFINITY, finite_bounds ? 0.9 : INFINITY};
+    const double expected_lower[] = {0, -0.7, 0.25}, expected_row_lower[] = {finite_bounds ? 0.2 : 0, 0};
+    const double x[] = {0.4, 0.1, 0.6}, y[] = {0.1, -0.2}, optimum[] = {0, 0.05, 0.25};
+    cone_spec_t variable[] = {{.type = CONE_PSD, .start_idx = 0, .v_dim = 1},
+                              {.type = CONE_PSD, .start_idx = 2, .v_dim = 1}};
+    cone_spec_t affine[] = {{.type = CONE_PSD, .start_idx = 0, .v_dim = 1},
+                            {.type = CONE_PSD, .start_idx = 1, .v_dim = 1}};
+    matrix_desc_t Q = {.m = 3, .n = 3, .fmt = matrix_dense};
+    matrix_desc_t F = {.m = 2, .n = 3, .fmt = matrix_dense};
+    Q.data.dense.A = q;
+    F.data.dense.A = f;
+    qp_problem_t *problem = create_qp_problem(c, &Q, NULL, NULL, NULL, NULL, NULL, lower, upper,
+                                             NULL, 2, variable, &F, offset, 2, affine);
+    qp_problem_t *bounds = create_qp_problem(c, &Q, NULL, NULL, &F, expected_row_lower, row_upper,
+                                            expected_lower, upper, NULL, 0, NULL, NULL, NULL, 0, NULL);
+    check(problem && bounds, "scalar PSD and explicit-bound problem construction");
+    if (!problem || !bounds)
+        goto cleanup;
+    if (finite_bounds)
+    {
+        memcpy(problem->constraint_lower_bound, row_lower, sizeof(row_lower));
+        memcpy(problem->constraint_upper_bound, row_upper, sizeof(row_upper));
+    }
+    memcpy(bounds->affine_cone_offset, offset, sizeof(offset));
+    set_start_values(problem, x, y);
+    set_start_values(bounds, x, y);
+    pdhg_parameters_t params;
+    parameters_without_scaling(&params);
+    qp_problem_t *working = preprocess_conic_problem(problem);
+    check(working && working != problem && working->constraint_matrix == problem->constraint_matrix &&
+          working->objective_sparse_matrix == problem->objective_sparse_matrix &&
+          working->objective_lowrank_matrix == problem->objective_lowrank_matrix &&
+          working->objective_lowrank_middle_matrix == problem->objective_lowrank_middle_matrix,
+          "scalar PSD normalization borrows all matrix representations");
+    if (!working)
+        goto cleanup;
+    params.termination_evaluation_frequency = 17;
+    params.termination_criteria.eps_optimal_relative = 1e-7;
+    params.termination_criteria.eps_feasible_relative = 1e-7;
+    params.termination_criteria.iteration_limit = 10000;
+    params.termination_criteria.time_sec_limit = 20;
+    pdhg_solver_state_t *actual = make_state(working, &params);
+    pdhg_solver_state_t *reference = make_state(bounds, &params);
+    free_preprocessed_conic_problem(working, problem);
+    check(actual->inner_solver->mode == INNER_SOLVER_DIRECT && !actual->has_variable_cones &&
+          actual->cones.num_blocks == 0 && actual->affine_cones.num_blocks == 0 &&
+          !actual->cones.psd && !actual->affine_cones.psd,
+          "scalar PSD becomes ordinary bounds with no PSD runtime and a direct diagonal-Q update");
+    check_vector("scalar PSD variable lower bounds", actual->variable_lower_bound, expected_lower, 3);
+    check_vector("scalar PSD affine lower bounds", actual->constraint_lower_bound, expected_row_lower, 2);
+    check_vector("scalar PSD affine offsets", actual->affine_cone_offset, offset, 2);
+    const int batches[] = {1, 16, 17};
+    for (int i = 0; i < 3; ++i)
+    {
+        pdhg_iterations(actual, &params, batches[i]);
+        pdhg_iterations(reference, &params, batches[i]);
+        compare_states(actual, reference);
+        double candidate[3];
+        download(candidate, reference->pdhg_primal_solution, 3);
+        check_vector("scalar PSD candidate equals explicit bounds", actual->pdhg_primal_solution, candidate, 3);
+    }
+    if (strcmp(pdhcg_device_name(), "cuda") == 0)
+        check(actual->inner_solver->linearized_context && actual->inner_solver->linearized_context->graph,
+              "scalar PSD uses the ordinary box CUDA graph");
+    pdhg_solver_state_free(actual);
+    pdhg_solver_state_free(reference);
+
+    for (int repeat = 0; repeat < 3; ++repeat)
+    {
+        pdhcg_result_t *result = solve_qp_problem(repeat == 2 ? bounds : problem, &params);
+        check(result && result->termination_reason == TERMINATION_REASON_OPTIMAL,
+              "repeated scalar PSD and explicit-bound solves converge");
+        if (result)
+            for (int i = 0; i < 3; ++i)
+                check(isfinite(result->primal_solution[i]) && fabs(result->primal_solution[i] - optimum[i]) < 2e-5,
+                      "scalar PSD solve reaches the analytical optimum");
+        pdhcg_result_free(result);
+        check(problem->cones.num_cones == 2 && problem->affine_cones.num_cones == 2 &&
+              memcmp(problem->variable_lower_bound, lower, sizeof(lower)) == 0 &&
+              memcmp(problem->constraint_lower_bound, row_lower, sizeof(row_lower)) == 0 &&
+              memcmp(problem->constraint_upper_bound, row_upper, sizeof(row_upper)) == 0 &&
+              memcmp(problem->affine_cone_offset, offset, sizeof(offset)) == 0,
+              "scalar PSD normalization preserves the user's bounds, offsets and cones across solves");
+    }
+cleanup:
+    qp_problem_free(problem);
+    qp_problem_free(bounds);
 }
 
 static void check_conic_linearized(cone_type_t type, bool affine)
@@ -952,29 +1134,419 @@ static void check_conic_linearized(cone_type_t type, bool affine)
     qp_problem_free(problem);
 }
 
-int main(void)
+static qp_problem_t *make_conic_batch_problem(bool variable, bool affine, bool fixed,
+                                             quad_obj_type_t quadratic, int psd_order, int psd_count)
 {
-    check_execution(false, 200);
-    check_execution(true, 200);
-    check_execution(false, 400);
-    check_execution(true, 400);
-    check_fixed_point_after_halpern();
-    check_iteration_batches(false, 200);
-    check_iteration_batches(true, 200);
-    check_iteration_batches(false, 400);
-    check_iteration_batches(true, 400);
-    check_lowrank_execution(PDHCG_D_NONE, false);
-    check_lowrank_execution(PDHCG_D_DIAG, true);
-    check_lowrank_execution(PDHCG_D_DENSE, false);
-    check_lowrank_execution(PDHCG_D_DENSE, true);
-    check_iteration_limits();
-    check_unconstrained_linearized();
-    check_inner_solver_modes();
-    check_diagonal_psd_step();
-    check_conic_linearized(CONE_STANDARD_SOC, false);
-    check_conic_linearized(CONE_STANDARD_SOC, true);
-    check_conic_linearized(CONE_PSD, false);
-    check_conic_linearized(CONE_PSD, true);
+    cone_spec_t cones[] = {
+        {.type = CONE_STANDARD_SOC, .start_idx = 0, .v_dim = 1},
+        {.type = CONE_ROTATED_SOC, .start_idx = 3, .v_dim = 1},
+        {.type = CONE_EXPONENTIAL, .start_idx = 6, .v_dim = 1},
+        {.type = CONE_POWER, .start_idx = 9, .v_dim = 1, .power_alpha = 0.3},
+        {.type = CONE_PSD, .start_idx = 12, .v_dim = 2},
+        {.type = CONE_PSD, .start_idx = 15, .v_dim = 3},
+        {.type = CONE_PSD, .start_idx = 21, .v_dim = 2},
+        {.type = CONE_PSD, .start_idx = 24, .v_dim = 1}};
+    int count = sizeof(cones) / sizeof(cones[0]);
+    int length = 25;
+    if (psd_order < 0)
+    {
+        count = 4;
+        length = 12;
+    }
+    else if (psd_order > 0)
+    {
+        int block_length = psd_order * (psd_order + 1) / 2;
+        count = psd_count;
+        length = count * block_length;
+        for (int i = 0; i < count; ++i)
+            cones[i] = (cone_spec_t){.type = CONE_PSD, .start_idx = i * block_length, .v_dim = psd_order};
+    }
+    int n = length + 2;
+    int *rows = safe_malloc((size_t)(n + 1) * sizeof(int));
+    int *columns = safe_malloc((size_t)3 * n * sizeof(int));
+    double *values = safe_malloc((size_t)3 * n * sizeof(double));
+    int *f_rows = safe_malloc((size_t)(length + 1) * sizeof(int));
+    int *f_columns = safe_malloc((size_t)length * sizeof(int));
+    double *f_values = safe_malloc((size_t)length * sizeof(double));
+    double *c = safe_malloc((size_t)n * sizeof(double));
+    double *lower = safe_malloc((size_t)n * sizeof(double));
+    double *upper = safe_malloc((size_t)n * sizeof(double));
+    double *x = safe_malloc((size_t)n * sizeof(double));
+    double *y = safe_malloc((size_t)n * sizeof(double));
+    double *offset = safe_malloc((size_t)length * sizeof(double));
+    double *r = safe_malloc((size_t)2 * n * sizeof(double));
+    int nnz = 0;
+    for (int i = 0; i < n; ++i)
+    {
+        rows[i] = nnz;
+        for (int j = i - 1; j <= i + 1; ++j)
+            if (j >= 0 && j < n && (quadratic != PDHCG_DIAG_Q || i == j))
+            {
+                columns[nnz] = j;
+                double value = i == j ? 1.5 + 0.2 * (i % 4) : 0.1;
+                if (quadratic == PDHCG_DIAG_Q && (i % 4 == 0 || i == n - 1))
+                    value = 0.0;
+                values[nnz++] = value;
+            }
+        c[i] = 0.4 * (i % 5 - 2);
+        lower[i] = -INFINITY;
+        upper[i] = INFINITY;
+        x[i] = 0.1 * (i % 7 - 3);
+        y[i] = 0.04 * (i % 5 - 2);
+        r[i] = 0.03 * (i % 5 - 2);
+        r[n + i] = 0.04 * (i % 3 - 1);
+        if (i < length)
+        {
+            f_rows[i] = f_columns[i] = i;
+            f_values[i] = 0.5 + 0.03 * (i % 7);
+            offset[i] = 0.05 * (i % 5 - 2);
+        }
+    }
+    rows[n] = nnz;
+    f_rows[length] = length;
+    lower[length] = -0.5;
+    upper[length + 1] = 0.7;
+    c[length] = 1.0;
+    c[length + 1] = -1.0;
+    if (quadratic == PDHCG_DIAG_Q)
+    {
+        x[length] = lower[length];
+        x[length + 1] = upper[length + 1];
+    }
+    char fixed_masks[4][3] = {{1, 0, 0}, {0, 1, 0}, {0, 1, 0}, {0, 1, 0}};
+    if (fixed)
+        for (int i = 0; i < 4; ++i)
+        {
+            int index = 3 * i + (i != 0);
+            x[index] = i == 0 ? 0.25 : 1.0;
+        }
+    cone_spec_t variable_cones[8];
+    memcpy(variable_cones, cones, sizeof(cones));
+    if (fixed)
+        for (int i = 0; i < 4; ++i)
+            variable_cones[i].is_fixed = fixed_masks[i];
+
+    const double middle[] = {1.4, 0.2, 0.2, 0.8};
+    matrix_desc_t Q = {.m = n, .n = n, .fmt = matrix_csr};
+    Q.data.csr.nnz = nnz;
+    Q.data.csr.row_ptr = rows;
+    Q.data.csr.col_ind = columns;
+    Q.data.csr.vals = values;
+    matrix_desc_t R = {.m = 2, .n = n, .fmt = matrix_dense};
+    R.data.dense.A = r;
+    matrix_desc_t D = {.m = 2, .n = 2, .fmt = matrix_dense};
+    D.data.dense.A = middle;
+    matrix_desc_t F = {.m = length, .n = n, .fmt = matrix_csr};
+    F.data.csr.nnz = length;
+    F.data.csr.row_ptr = f_rows;
+    F.data.csr.col_ind = f_columns;
+    F.data.csr.vals = f_values;
+    const int a_rows[] = {0, 1, 2}, a_columns[] = {length, length + 1};
+    const double a_values[] = {0.8, -0.6}, row_lower[] = {-0.3, -INFINITY}, row_upper[] = {0.4, 0.2};
+    matrix_desc_t A = {.m = 2, .n = n, .fmt = matrix_csr};
+    A.data.csr.nnz = 2;
+    A.data.csr.row_ptr = a_rows;
+    A.data.csr.col_ind = a_columns;
+    A.data.csr.vals = a_values;
+    matrix_desc_t empty_A = {.m = 0, .n = n, .fmt = matrix_csr};
+    empty_A.data.csr.row_ptr = a_rows;
+    bool lowrank = quadratic == PDHCG_LOW_RANK_PLUS_SPARSE_Q;
+    qp_problem_t *problem = create_qp_problem(c, quadratic == PDHCG_NON_Q ? NULL : &Q,
+                                             lowrank ? &R : NULL, lowrank ? &D : NULL,
+                                             affine ? &A : &empty_A, affine ? row_lower : NULL,
+                                             affine ? row_upper : NULL, lower, upper, NULL,
+                                             variable ? count : 0, variable ? variable_cones : NULL,
+                                             affine ? &F : NULL, affine ? offset : NULL,
+                                             affine ? count : 0, affine ? cones : NULL);
+    if (problem)
+        set_start_values(problem, x, affine ? y : NULL);
+    free(rows); free(columns); free(values);
+    free(f_rows); free(f_columns); free(f_values);
+    free(c); free(lower); free(upper); free(x); free(y); free(offset); free(r);
+    return problem;
+}
+
+static void check_conic_batches(void)
+{
+    const struct
+    {
+        const char *name;
+        bool variable, affine, scaling, fixed;
+        quad_obj_type_t quadratic;
+        int psd_order, psd_count;
+        cone_proj_method_t method;
+    } cases[] = {
+        {"linear variable cones, no rows", true, false, false, false, PDHCG_NON_Q, -1, 0, PROJ_METHOD_THREAD},
+        {"non-PSD variable cones, no rows", true, false, false, false, PDHCG_SPARSE_Q, -1, 0, PROJ_METHOD_THREAD},
+        {"non-PSD affine cones, weighted grid", false, true, true, false, PDHCG_SPARSE_Q, -1, 0, PROJ_METHOD_GRID_WEIGHTED},
+        {"diagonal box QP, no rows", false, false, false, false, PDHCG_DIAG_Q, -1, 0, PROJ_METHOD_THREAD},
+        {"diagonal Q, variable cones, weighted grid", true, false, true, false, PDHCG_DIAG_Q, -1, 0, PROJ_METHOD_GRID_WEIGHTED},
+        {"diagonal Q, variable and affine cones, weighted grid", true, true, true, false, PDHCG_DIAG_Q, -1, 0, PROJ_METHOD_GRID_WEIGHTED},
+        {"SOC/RSOC warp", true, true, false, false, PDHCG_SPARSE_Q, -1, 0, PROJ_METHOD_WARP},
+        {"SOC/RSOC weighted block", true, true, true, false, PDHCG_DIAG_Q, -1, 0, PROJ_METHOD_BLOCK},
+        {"SOC/RSOC uniform grid", true, true, false, false, PDHCG_SPARSE_Q, -1, 0, PROJ_METHOD_GRID},
+        {"mixed variable and affine cones", true, true, false, false, PDHCG_SPARSE_Q, 0, 0, PROJ_METHOD_THREAD},
+        {"mixed cones, low-rank Q, fixed sections", true, true, true, true, PDHCG_LOW_RANK_PLUS_SPARSE_Q, 0, 0, PROJ_METHOD_THREAD},
+        {"mixed cones, diagonal Q", true, true, false, false, PDHCG_DIAG_Q, 0, 0, PROJ_METHOD_THREAD},
+        {"linear SDP", true, false, true, false, PDHCG_NON_Q, 3, 1, PROJ_METHOD_THREAD},
+        {"linear affine cones", false, true, false, false, PDHCG_NON_Q, -1, 0, PROJ_METHOD_THREAD},
+        {"order-1 PSD batch", true, true, false, false, PDHCG_DIAG_Q, 1, 3, PROJ_METHOD_THREAD},
+        {"order-32 PSD batch", true, true, false, false, PDHCG_SPARSE_Q, 32, 3, PROJ_METHOD_THREAD},
+        {"order-33 affine PSD singleton", false, true, false, false, PDHCG_SPARSE_Q, 33, 1, PROJ_METHOD_THREAD},
+        {"order-33 PSD batch", true, true, false, false, PDHCG_SPARSE_Q, 33, 3, PROJ_METHOD_THREAD}};
+    for (size_t test = 0; test < sizeof(cases) / sizeof(cases[0]); ++test)
+    {
+        int before = failures;
+        qp_problem_t *problem = make_conic_batch_problem(cases[test].variable, cases[test].affine,
+                                                        cases[test].fixed, cases[test].quadratic,
+                                                        cases[test].psd_order, cases[test].psd_count);
+        check(problem != NULL, "conic batch problem construction");
+        if (!problem)
+            continue;
+        pdhg_parameters_t params;
+        parameters_without_scaling(&params);
+        params.termination_evaluation_frequency = 17;
+        params.reflection_coefficient = 0.7;
+        params.l_inf_ruiz_iterations = cases[test].scaling ? 3 : 0;
+        params.use_cone_preserving_scaling = !cases[test].scaling;
+        qp_problem_t *working = preprocess_conic_problem(problem);
+        check(working != NULL, "conic batch preprocessing");
+        if (!working)
+        {
+            qp_problem_free(problem);
+            continue;
+        }
+        pdhg_solver_state_t *reference = make_state(working, &params);
+        pdhg_solver_state_t *actual = make_state(working, &params);
+        free_preprocessed_conic_problem(working, problem);
+        linearized_context_t *reference_context = reference->inner_solver->linearized_context;
+        reference->inner_solver->linearized_context = NULL;
+        linearized_context_t *context = actual->inner_solver->linearized_context;
+        reference->best_primal_weight = actual->best_primal_weight = 1.3;
+        bool cuda = strcmp(pdhcg_device_name(), "cuda") == 0;
+        if (cuda && cases[test].method != PROJ_METHOD_THREAD)
+        {
+            /* Exercise every stream-aware launcher and captured workspace
+               reset on small cones; ordinary GRID uses uniform free cones. */
+            pdhg_solver_state_t *states[] = {reference, actual};
+            for (int i = 0; i < 2; ++i)
+            {
+                cone_runtime_t *runtimes[] = {&states[i]->cones, &states[i]->affine_cones};
+                for (int axis = 0; axis < 2; ++axis)
+                    for (int bucket = 0; bucket < runtimes[axis]->num_buckets; ++bucket)
+                        if (runtimes[axis]->buckets[bucket].type == CONE_STANDARD_SOC ||
+                            runtimes[axis]->buckets[bucket].type == CONE_ROTATED_SOC)
+                            runtimes[axis]->buckets[bucket].method = cases[test].method;
+            }
+        }
+        int n = actual->num_variables, m = actual->num_constraints;
+        double *values = safe_malloc((size_t)(n > m ? n : m) * sizeof(double));
+        double *first_step = safe_malloc((size_t)4 * n * sizeof(double));
+        double *old_primal = first_step, *anchor = first_step + n;
+        double *expected_current = first_step + 2 * n, *expected_reflected = first_step + 3 * n;
+        download(old_primal, reference->current_primal_solution, n);
+        download(anchor, reference->initial_primal_solution, n);
+        double weight = (double)(reference->inner_count + 1) / (reference->inner_count + 2);
+        if (!cases[test].variable && !cases[test].affine)
+            expected_first_step(problem, reference, params.reflection_coefficient,
+                                 expected_current, NULL, expected_reflected, NULL);
+        /* A missing post-projection reflection must also fail on the two
+           box coordinates outside every cone. */
+        for (int i = 0; i < n; ++i)
+            values[i] = 9.0 + 0.001 * i;
+        upload(reference->reflected_primal_solution, values, n);
+        upload(actual->reflected_primal_solution, values, n);
+        const int batches[] = {1, 17, 17, 5, 17};
+        for (size_t batch = 0; batch < sizeof(batches) / sizeof(batches[0]); ++batch)
+        {
+            void *graph = context ? context->graph : NULL;
+            pdhg_solver_state_t *states[] = {reference, actual};
+            for (int i = 0; i < 2; ++i)
+            {
+                if (batch == 2)
+                {
+                    compute_residual(states[i], params.optimality_norm);
+                    perform_restart(states[i], &params);
+                }
+                if (batch == 3)
+                {
+                    states[i]->step_size = 0.09;
+                    states[i]->primal_weight = 0.6;
+                    sync_step_sizes_to_device(states[i]);
+                }
+                pdhg_iterations(states[i], &params, 1);
+                if (batch == 2)
+                {
+                    compute_fixed_point_error(states[i]);
+                    states[i]->initial_fixed_point_error = states[i]->fixed_point_error;
+                }
+                if (batches[batch] > 1)
+                    pdhg_iterations(states[i], &params, batches[batch] - 1);
+                compute_fixed_point_error(states[i]);
+            }
+            if (cuda)
+            {
+                if (cases[test].psd_order >= 0 && cases[test].psd_order != 1)
+                    check(context && context->graph == NULL,
+                          "PSD batches retain fused execution without a CUDA graph");
+                else if (batches[batch] == params.termination_evaluation_frequency)
+                    check(context && context->graph != NULL,
+                          "graph-compatible projection batch creates its CUDA graph");
+            }
+            if (graph)
+                check(context->graph == graph, "conic graph survives restart, step changes and partial batches");
+            compare_states(actual, reference);
+            if (batch == 0)
+                for (int i = 0; i < 2; ++i)
+                {
+                    if (cases[test].variable || cases[test].affine)
+                    {
+                        download(values, states[i]->pdhg_primal_solution, n);
+                        for (int j = 0; j < n; ++j)
+                        {
+                            expected_reflected[j] = 2.0 * values[j] - old_primal[j];
+                            expected_current[j] = weight * (params.reflection_coefficient * expected_reflected[j] +
+                                (1.0 - params.reflection_coefficient) * old_primal[j]) + (1.0 - weight) * anchor[j];
+                        }
+                    }
+                    check_vector("first-step primal reflection", states[i]->reflected_primal_solution, expected_reflected, n);
+                    check_vector("first-step Halpern iterate", states[i]->current_primal_solution, expected_current, n);
+                }
+            download(values, reference->pdhg_primal_solution, n);
+            check_vector("conic primal candidate", actual->pdhg_primal_solution, values, n);
+            download(values, reference->pdhg_dual_solution, m);
+            check_vector("conic dual candidate", actual->pdhg_dual_solution, values, m);
+            download(values, reference->delta_primal_solution, n);
+            check_vector("conic fixed-point primal direction", actual->delta_primal_solution, values, n);
+            download(values, reference->delta_dual_solution, m);
+            check_vector("conic fixed-point dual direction", actual->delta_dual_solution, values, m);
+            if (actual->inner_solver->mode == INNER_SOLVER_DIRECT)
+            {
+                if (cases[test].quadratic == PDHCG_NON_Q)
+                {
+                    download(values, reference->dual_slack, n);
+                    check_vector("linear conic bound multipliers", actual->dual_slack, values, n);
+                }
+                compute_residual(reference, params.optimality_norm);
+                compute_residual(actual, params.optimality_norm);
+                download(values, reference->dual_slack, n);
+                check_vector("direct-update bound multipliers", actual->dual_slack, values, n);
+                download(values, reference->dual_residual, n);
+                check_vector("direct-update dual residual", actual->dual_residual, values, n);
+                download(values, reference->primal_residual, m);
+                check_vector("direct-update primal residual", actual->primal_residual, values, m);
+            }
+            check(actual->inner_count == reference->inner_count && actual->total_count == reference->total_count,
+                  "conic batch iteration counts");
+            check(isfinite(actual->fixed_point_error) &&
+                  fabs(actual->fixed_point_error - reference->fixed_point_error) <=
+                      2e-10 * (1.0 + fabs(reference->fixed_point_error)), "conic batch fixed-point error");
+            check(isfinite(actual->initial_fixed_point_error) &&
+                  fabs(actual->initial_fixed_point_error - reference->initial_fixed_point_error) <=
+                      2e-10 * (1.0 + fabs(reference->initial_fixed_point_error)), "conic restart first-step error");
+        }
+        printf("Conic execution (%s, %s): %s\n", cases[test].name,
+               !cuda ? "CPU" : context && context->graph ? "CUDA graph" : "CUDA fused",
+               failures == before ? "PASS" : "FAIL");
+        free(first_step);
+        free(values);
+        reference->inner_solver->linearized_context = reference_context;
+        pdhg_solver_state_free(reference);
+        pdhg_solver_state_free(actual);
+        qp_problem_free(problem);
+    }
+}
+
+static void check_exponential_polar_boundary(void)
+{
+    const int empty_rows[] = {0};
+    const double objective[] = {0.0, 0.0, 0.0};
+    matrix_desc_t A = {.m = 0, .n = 3, .fmt = matrix_csr};
+    A.data.csr.row_ptr = empty_rows;
+    cone_spec_t cone = {.type = CONE_EXPONENTIAL, .v_dim = 1};
+    qp_problem_t *problem = create_qp_problem(objective, NULL, NULL, NULL, &A,
+                                             NULL, NULL, NULL, NULL, NULL, 1, &cone, NULL, NULL, 0, NULL);
+    check(problem != NULL, "exponential polar boundary problem construction");
+    if (!problem)
+        return;
+    pdhg_parameters_t params;
+    parameters_without_scaling(&params);
+    pdhg_solver_state_t *state = make_state(problem, &params);
+    const int exponents[] = {-20, 0, 20};
+    for (size_t scale = 0; scale < sizeof(exponents) / sizeof(exponents[0]); ++scale)
+    {
+        double factor = ldexp(1.0, exponents[scale]);
+        /* (1/2, (1-log(2))/2, -1/4) is on the polar boundary. Projection
+           is nonexpansive, so perturbing it by a few ulps must stay near zero. */
+        const double z[] = {nextafter(-0.25 * factor, -INFINITY), -0.25 * factor,
+                            nextafter(-0.25 * factor, INFINITY), -0.24999999999999994 * factor};
+        for (size_t side = 0; side < sizeof(z) / sizeof(z[0]); ++side)
+        {
+            double point[] = {0.5 * factor, 0.15342640972002733 * factor, z[side]};
+            double projected[3];
+            upload(state->pdhg_primal_solution, point, 3);
+            project_cone_runtime(state, &state->cones, state->pdhg_primal_solution,
+                                 NULL, state->cones.projection_workspace, NULL);
+            download(projected, state->pdhg_primal_solution, 3);
+            double norm = hypot(hypot(point[0], point[1]), point[2]);
+            double projected_norm = hypot(hypot(projected[0], projected[1]), projected[2]);
+            if (!isfinite(projected_norm) || projected_norm > 64.0 * DBL_EPSILON * norm)
+                fprintf(stderr, "exponential polar boundary: scale=2^%d side=%zu norm=%.17g\n",
+                        exponents[scale], side, projected_norm);
+            check(isfinite(projected_norm) && projected_norm <= 64.0 * DBL_EPSILON * norm,
+                  "exponential projection is nonexpansive across the polar boundary");
+        }
+    }
+    pdhg_solver_state_free(state);
+    qp_problem_free(problem);
+}
+
+int main(int argc, char **argv)
+{
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    bool scalar_only = argc == 2 && strcmp(argv[1], "--scalar-psd-only") == 0;
+    if (argc > 2 || (argc == 2 && strcmp(argv[1], "--conic-only") != 0 && !scalar_only))
+    {
+        fprintf(stderr, "Usage: %s [--conic-only|--scalar-psd-only]\n", argv[0]);
+        return 2;
+    }
+    if (argc == 1 || scalar_only)
+    {
+        check_scalar_psd_bounds(false);
+        check_scalar_psd_bounds(true);
+    }
+    if (scalar_only)
+    {
+        printf("scalar PSD normalization: %s\n", failures ? "FAIL" : "PASS");
+        return failures != 0;
+    }
+    if (argc == 1)
+    {
+        check_execution(false, 200);
+        check_execution(true, 200);
+        check_execution(false, 400);
+        check_execution(true, 400);
+        check_fixed_point_after_halpern();
+        check_iteration_batches(false, 200);
+        check_iteration_batches(true, 200);
+        check_iteration_batches(false, 400);
+        check_iteration_batches(true, 400);
+        check_lowrank_execution(PDHCG_D_NONE, false);
+        check_lowrank_execution(PDHCG_D_DIAG, true);
+        check_lowrank_execution(PDHCG_D_DENSE, false);
+        check_lowrank_execution(PDHCG_D_DENSE, true);
+        check_iteration_limits();
+        check_unconstrained_linearized();
+        check_inner_solver_modes();
+        check_diagonal_psd_step();
+        check_conic_linearized(CONE_STANDARD_SOC, false);
+        check_conic_linearized(CONE_STANDARD_SOC, true);
+        check_conic_linearized(CONE_PSD, false);
+        check_conic_linearized(CONE_PSD, true);
+    }
+    check_nonconvex_diagonal_soc_step();
+    check_exponential_polar_boundary();
+    check_conic_batches();
     printf("linearized execution: %s\n", failures ? "FAIL" : "PASS");
     return failures != 0;
 }

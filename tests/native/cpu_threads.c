@@ -157,7 +157,7 @@ static void *psd_projection(void *argument)
     psd_projection_runtime_t *runtime = create_psd_projection_runtime(starts, orders, 4, 0);
     CHECK(runtime != NULL);
     check_blas(previous);
-    project_psd_cones(runtime, vector);
+    project_psd_cones(runtime, vector, NULL, NULL, NULL);
     check_blas(previous);
     for (int k = 0; k < 4; ++k)
     {

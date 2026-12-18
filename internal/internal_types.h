@@ -127,7 +127,7 @@ typedef struct
     int *v_dim;                           /* permuted by bucket */
     double *power_alpha;                  /* permuted by bucket; NULL if no power cones */
     char *is_fixed;                       /* NULL if no fixes */
-    unsigned char *infeasibility_type;    /* device [num_variables], variable side: 0 box, 1 cone, 2 fixed section */
+    unsigned char *coordinate_type;    /* device [num_variables], variable side: 0 box, 1 cone, 2 fixed section */
     double *projection_workspace;        /* device [PDHCG_CONE_WORKSPACE_STRIDE * num_blocks] */
     double *residual_workspace;          /* device [PDHCG_CONE_WORKSPACE_STRIDE * num_blocks] */
     double *infeasibility_workspace;     /* device [PDHCG_CONE_WORKSPACE_STRIDE * num_blocks] */

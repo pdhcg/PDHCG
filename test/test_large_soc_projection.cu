@@ -74,12 +74,12 @@ static int compare_primal_projection(int k, double w, double z)
     CUDA_CHECK(cudaMemset(d_grid_workspace, 0, sizeof(double)));
 
     project_standard_soc_warp_kernel<<<1, THREADS_PER_BLOCK>>>(
-        d_warp, d_scaling, d_warp_workspace, d_start, d_vdim, NULL, 1);
+        d_warp, NULL, NULL, d_scaling, d_warp_workspace, d_start, d_vdim, NULL, 1);
     project_standard_soc_grid_reduce_kernel<<<blocks_per_cone, THREADS_PER_BLOCK>>>(
         d_grid, d_grid_workspace, d_start, d_vdim, 1, blocks_per_cone);
-    project_standard_soc_grid_finalize_kernel<<<1, THREADS_PER_BLOCK>>>(d_grid, d_grid_workspace, d_start, d_vdim, 1);
+    project_standard_soc_grid_finalize_kernel<<<1, THREADS_PER_BLOCK>>>(d_grid, NULL, NULL, d_grid_workspace, d_start, d_vdim, 1);
     project_standard_soc_grid_apply_kernel<<<blocks_per_cone, THREADS_PER_BLOCK>>>(
-        d_grid, d_grid_workspace, d_start, d_vdim, 1, blocks_per_cone);
+        d_grid, NULL, NULL, d_grid_workspace, d_start, d_vdim, 1, blocks_per_cone);
     CUDA_CHECK(cudaGetLastError());
     CUDA_CHECK(cudaDeviceSynchronize());
 

@@ -88,9 +88,11 @@ extern "C"
                                                                 int n,
                                                                 double step_size);
 
+    /* Major primal updates accept NULL reflected_primal to defer reflection. */
     __global__ void compute_lp_next_pdhg_primal_solution_major_kernel(const double *current_primal,
                                                                       double *pdhg_primal,
                                                                       double *reflected_primal,
+                                                                      const unsigned char *coordinate_type,
                                                                       const double *dual_product,
                                                                       const double *objective,
                                                                       const double *var_lb,
@@ -112,6 +114,7 @@ extern "C"
     __global__ void compute_diagonal_q_next_pdhg_primal_solution_major_kernel(const double *current_primal,
                                                                               double *pdhg_primal,
                                                                               double *reflected_primal,
+                                                                              const unsigned char *coordinate_type,
                                                                               double *objective_product,
                                                                               const double *dual_product,
                                                                               const double *objective,
@@ -211,6 +214,7 @@ extern "C"
     __global__ void primal_gradient_descent_kernel_major(const double *dual_product,
                                                          const double *current_primal_solution,
                                                          double *reflected_primal,
+                                                         const unsigned char *coordinate_type,
                                                          double *pdhg_primal_solution,
                                                          const double *objective_vector,
                                                          const double *objective_product,
@@ -296,10 +300,10 @@ extern "C"
                                                               const double *d_alpha,
                                                               const int n_vars);
 
-    __global__ void primal_bb_final_kernel(const double *current_primal_solution,
-                                           const double *pdhg_primal_solution,
-                                           double *reflected_primal_solution,
-                                           const int n_vars);
+    __global__ void compute_primal_reflection_kernel(const double *current_primal_solution,
+                                                     const double *pdhg_primal_solution,
+                                                     double *reflected_primal_solution,
+                                                     const int n_vars);
 
     // ======================================================================
     // Residuals & Infeasibility Metrics

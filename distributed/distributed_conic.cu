@@ -183,6 +183,8 @@ static __global__ void collect_projection_stats_kernel(const double *__restrict_
 }
 
 static __global__ void apply_projection_kernel(double *__restrict__ primal,
+                                               double *__restrict__ reflected,
+                                               const double *__restrict__ current,
                                                const int *__restrict__ local_start,
                                                const int *__restrict__ local_first,
                                                const int *__restrict__ local_count,
@@ -315,6 +317,8 @@ static __global__ void apply_projection_kernel(double *__restrict__ primal,
             primal[start + offset] = new_aux0;
         else if (relative == k + 1 && update_aux1)
             primal[start + offset] = new_aux1;
+        if (reflected)
+            reflected[start + offset] = 2.0 * primal[start + offset] - current[start + offset];
     }
 }
 
@@ -604,24 +608,6 @@ static __global__ void apply_residual_kernel(double *__restrict__ dual_residual,
     }
 }
 
-static __global__ void recompute_reflected_kernel(double *__restrict__ reflected,
-                                                  const double *__restrict__ primal,
-                                                  const double *__restrict__ current,
-                                                  const int *__restrict__ local_start,
-                                                  const int *__restrict__ local_count,
-                                                  int num_cones)
-{
-    int cone = blockIdx.x;
-    if (cone >= num_cones)
-        return;
-    int start = local_start[cone];
-    int count = local_count[cone];
-    int first_offset = (int)blockIdx.y * blockDim.x + threadIdx.x;
-    int stride = blockDim.x * gridDim.y;
-    for (int offset = first_offset; offset < count; offset += stride)
-        reflected[start + offset] = 2.0 * primal[start + offset] - current[start + offset];
-}
-
 static __global__ void set_dual_slack_kernel(double *__restrict__ dual_slack,
                                              const double *__restrict__ effective_objective,
                                              const double *__restrict__ dual_product,
@@ -895,7 +881,7 @@ void initialize_split_cones(pdhg_solver_state_t *state)
     state->affine_cones.split = allocate_split_runtime(state, affine_partition, CONE_AXIS_CONSTRAINT);
 }
 
-void initialize_split_cone_infeasibility_type(const pdhg_solver_state_t *state, unsigned char *host_type)
+void initialize_split_cone_coordinate_type(const pdhg_solver_state_t *state, unsigned char *host_type)
 {
     if (!state->grid_context || !host_type)
         return;
@@ -936,7 +922,8 @@ void free_split_cones(pdhg_solver_state_t *state)
     state->affine_cones.split = NULL;
 }
 
-void project_split_cones(pdhg_solver_state_t *state, cone_runtime_t *runtime, double *vector)
+void project_split_cones(pdhg_solver_state_t *state, cone_runtime_t *runtime, double *vector,
+                         double *reflected_primal)
 {
     distributed_cone_split_t *split = runtime ? runtime->split : NULL;
     if (!split || split->num_cones <= 0)
@@ -950,6 +937,8 @@ void project_split_cones(pdhg_solver_state_t *state, cone_runtime_t *runtime, do
     pdhcg_comm_scope_t scope = runtime->axis == CONE_AXIS_VARIABLE ? PDHCG_SCOPE_ROW : PDHCG_SCOPE_COL;
     pdhcg_all_reduce_array(state->grid_context, split->stats, K * PROJECTION_STATS, PDHCG_OP_SUM, scope, 0);
     apply_projection_kernel<<<grid, DIST_CONE_THREADS>>>(vector,
+                                                         reflected_primal,
+                                                         reflected_primal ? state->current_primal_solution : NULL,
                                                          split->local_start,
                                                          split->local_first,
                                                          split->local_count,
@@ -958,20 +947,6 @@ void project_split_cones(pdhg_solver_state_t *state, cone_runtime_t *runtime, do
                                                          split->fixed_mask,
                                                          split->stats,
                                                          K);
-    CUDA_CHECK(cudaGetLastError());
-}
-
-void recompute_split_cone_reflected(pdhg_solver_state_t *state,
-                                    double *reflected_primal,
-                                    const double *pdhg_primal,
-                                    const double *current_primal)
-{
-    distributed_cone_split_t *split = state->cones.split;
-    if (!split || split->num_cones <= 0)
-        return;
-    dim3 grid((unsigned int)split->num_cones, (unsigned int)split->blocks_per_cone);
-    recompute_reflected_kernel<<<grid, DIST_CONE_THREADS>>>(
-        reflected_primal, pdhg_primal, current_primal, split->local_start, split->local_count, split->num_cones);
     CUDA_CHECK(cudaGetLastError());
 }
 

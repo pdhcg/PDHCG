@@ -71,15 +71,9 @@ static inline void project_power_cone_point_normalized(
         }
     }
 
-    double c_x = 4.0 * alpha * (wz / wx);
-    double c_y = 4.0 * om * (wz / wy);
+    double k_x = alpha * (wz / wx);
+    double k_y = om * (wz / wy);
 
-    /*
-     * Bisect in log(rho).  When one input axis is negative and alpha is close
-     * to an endpoint, the positive root can be many orders of magnitude below
-     * |r_z|.  A linear relative floor would then converge to an infeasible
-     * point instead of the nonzero root.
-     */
     double lo = log(DBL_MIN);
     double hi = log(abs_rz);
     if (!(hi > lo))
@@ -90,21 +84,51 @@ static inline void project_power_cone_point_normalized(
         return;
     }
 
-    for (int it = 0; it < 80; ++it)
+    double log_rho = fmax(lo + 0.5 * (hi - lo), hi - 0.69314718055994530942);
+    for (int it = 0; it < 96; ++it)
     {
-        double log_rho = lo + 0.5 * (hi - lo);
         double rho = exp(log_rho);
-        double x = positive_quadratic_root(rx, 0.25 * c_x * rho * (abs_rz - rho));
-        double y = positive_quadratic_root(ry, 0.25 * c_y * rho * (abs_rz - rho));
-        bool above_boundary = x > 0.0 && y > 0.0 && alpha * log(x) + om * log(y) > log_rho;
-        if (above_boundary)
+        double x = positive_quadratic_root(rx, k_x * rho * (abs_rz - rho));
+        double y = positive_quadratic_root(ry, k_y * rho * (abs_rz - rho));
+        double log_bound = x > 0.0 && y > 0.0 ? alpha * log(x) + om * log(y) : -INFINITY;
+        double residual = log_bound - log_rho;
+        double next = NAN;
+        if (it < 16 && x > 0.0 && y > 0.0 && isfinite(residual))
+        {
+            /* Differentiate x^2-r_x*x=k_x*rho*(|r_z|-rho) in log(rho).
+               This ordering avoids forming x*(2*x-r_x) for tiny roots. */
+            double dx = (k_x * rho / x) * ((abs_rz - 2.0 * rho) / (2.0 * x - rx));
+            double dy = (k_y * rho / y) * ((abs_rz - 2.0 * rho) / (2.0 * y - ry));
+            double derivative = alpha * dx + om * dy - 1.0;
+            if (derivative < 0.0 && isfinite(derivative))
+            {
+                double step = residual / derivative;
+                double tolerance = 4.0 * DBL_EPSILON * (1.0 + fabs(log_rho));
+                if (fabs(step) <= tolerance && fabs(residual) <= tolerance)
+                {
+                    *xo = x;
+                    *yo = y;
+                    *zo = sgn_rz * fmin(rho, exp(log_bound));
+                    return;
+                }
+                next = log_rho - step;
+            }
+        }
+        if (residual > 0.0)
             lo = log_rho;
         else
             hi = log_rho;
+        double midpoint = lo + 0.5 * (hi - lo);
+        if (midpoint == lo || midpoint == hi)
+        {
+            log_rho = midpoint;
+            break;
+        }
+        log_rho = isfinite(next) && next > lo && next < hi ? next : midpoint;
     }
-    double rho = exp(lo + 0.5 * (hi - lo));
-    *xo = positive_quadratic_root(rx, 0.25 * c_x * rho * (abs_rz - rho));
-    *yo = positive_quadratic_root(ry, 0.25 * c_y * rho * (abs_rz - rho));
+    double rho = exp(log_rho);
+    *xo = positive_quadratic_root(rx, k_x * rho * (abs_rz - rho));
+    *yo = positive_quadratic_root(ry, k_y * rho * (abs_rz - rho));
     double log_bound = alpha * log(*xo) + om * log(*yo);
     *zo = sgn_rz * fmin(rho, exp(log_bound));
 }
@@ -183,6 +207,8 @@ static inline void project_power_xy_fixed_z_normalized(
         for (int it = 0; it < 80; ++it)
         {
             double candidate = lo + 0.5 * (floor_hi - lo);
+            if (candidate == lo || candidate == floor_hi)
+                break;
             if (power_xy_log_boundary(candidate, rx, ry, wx, wy, alpha) < target)
                 lo = candidate;
             else
@@ -197,6 +223,8 @@ static inline void project_power_xy_fixed_z_normalized(
         for (int it = 0; it < 96; ++it)
         {
             double log_lambda = log_lo + 0.5 * (log_hi - log_lo);
+            if (log_lambda == log_lo || log_lambda == log_hi)
+                break;
             double candidate = exp(log_lambda);
             if (power_xy_log_boundary(candidate, rx, ry, wx, wy, alpha) < target)
                 log_lo = log_lambda;
@@ -310,7 +338,7 @@ static inline void project_power_section_fixed_axis_normalized(double fixed_axis
     for (int it = 0; it < 80; ++it)
     {
         double other = lo + 0.5 * (hi - lo);
-        if (other == 0.0)
+        if (other == lo || other == hi)
             break;
         double derivative = power_section_derivative(other, r_other, abs_rz, w_other, wz, log_coefficient, other_exp);
         if (derivative < 0.0)
@@ -425,14 +453,18 @@ static inline void project_power_cone_point_with_fixed(double rx,
 }
 
 static void power_project(double *__restrict__ primal_solution,
+                          double *__restrict__ reflected_primal,
+                          const double *__restrict__ current_primal,
                           const double *__restrict__ variable_rescaling,
                           double *__restrict__ workspace,
                           const int *__restrict__ start_idx,
                           const int *__restrict__ v_dim,
                           const double *__restrict__ power_alpha,
                           const char *__restrict__ is_fixed,
-                          int num_blocks)
+                          int num_blocks,
+                          void *stream)
 {
+    (void)stream;
     (void)v_dim;
     (void)workspace;
 #pragma omp parallel for schedule(static) if (num_blocks >= 16)
@@ -472,6 +504,12 @@ static void power_project(double *__restrict__ primal_solution,
         primal_solution[s_idx + 0] = xo * d1;
         primal_solution[s_idx + 1] = yo * d2;
         primal_solution[s_idx + 2] = zo * d3;
+        if (reflected_primal)
+            for (int slot = 0; slot < 3; ++slot)
+            {
+                int index = s_idx + slot;
+                reflected_primal[index] = 2.0 * primal_solution[index] - current_primal[index];
+            }
     }
 }
 
@@ -480,14 +518,17 @@ static void power_diag(double *__restrict__ pdhg_primal,
                        const double *__restrict__ current_primal,
                        const double *__restrict__ variable_rescaling,
                        const double *__restrict__ Q_diag,
-                       double tau,
+                       const double *primal_step_size,
                        double *__restrict__ workspace,
                        const int *__restrict__ start_idx,
                        const int *__restrict__ v_dim,
                        const double *__restrict__ power_alpha,
                        const char *__restrict__ is_fixed,
-                       int num_blocks)
+                       int num_blocks,
+                       void *stream)
 {
+    const double tau = *primal_step_size;
+    (void)stream;
     (void)workspace;
     (void)v_dim;
 #pragma omp parallel for schedule(static) if (num_blocks >= 16)
@@ -530,11 +571,12 @@ static void power_diag(double *__restrict__ pdhg_primal,
         pdhg_primal[s_idx + 0] = xo * d1;
         pdhg_primal[s_idx + 1] = yo * d2;
         pdhg_primal[s_idx + 2] = zo * d3;
-        for (int m = 0; m < 3; ++m)
-        {
-            int idx = s_idx + m;
-            reflected_primal[idx] = 2.0 * pdhg_primal[idx] - current_primal[idx];
-        }
+        if (reflected_primal)
+            for (int m = 0; m < 3; ++m)
+            {
+                int idx = s_idx + m;
+                reflected_primal[idx] = 2.0 * pdhg_primal[idx] - current_primal[idx];
+            }
     }
 }
 

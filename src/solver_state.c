@@ -225,20 +225,17 @@ static void initialize_inner_solver(pdhg_solver_state_t *state, const pdhg_param
     state->inner_solver = (inner_solver_t *)safe_calloc(1, sizeof(inner_solver_t));
 
     state->inner_solver->mode = select_inner_solver_mode(state, params);
-    if (state->inner_solver->mode == INNER_SOLVER_LINEARIZED)
+    if (state->inner_solver->mode != INNER_SOLVER_INNER_LOOP)
     {
+        ALLOC_ZERO(state->d_primal_step_size, sizeof(double));
+        ALLOC_ZERO(state->d_dual_step_size, sizeof(double));
         state->inner_solver->linearized_context = pdhcg_device_linearized_create(state);
         if (state->inner_solver->linearized_context)
         {
-            ALLOC_ZERO(state->d_primal_step_size, sizeof(double));
-            ALLOC_ZERO(state->d_dual_step_size, sizeof(double));
             ALLOC_ZERO(state->d_inner_count, sizeof(int));
         }
         return;
     }
-    if (state->inner_solver->mode == INNER_SOLVER_DIRECT)
-        return;
-
     state->inner_solver->iteration_limit = params->inner_solver_parameters.iteration_limit;
     state->inner_solver->tol = params->inner_solver_parameters.initial_tolerance;
     state->inner_solver->min_tol = params->inner_solver_parameters.min_tolerance;
@@ -457,7 +454,7 @@ initialize_cone_layout(cone_runtime_t *runtime, const cone_blocks_t *cones, cons
         DEVICE_CHECK(pdhcg_device_allocate((void **)&runtime->power_violation_workspace, 2 * scalar_bytes));
 }
 
-static void initialize_infeasibility_cone_type(pdhg_solver_state_t *state, const cone_blocks_t *cones)
+static void initialize_cone_coordinate_type(pdhg_solver_state_t *state, const cone_blocks_t *cones)
 {
     if (!state->has_variable_cones || state->num_variables <= 0)
         return;
@@ -478,8 +475,8 @@ static void initialize_infeasibility_cone_type(pdhg_solver_state_t *state, const
         memset(type + start, cone_type, (size_t)length * sizeof(unsigned char));
     }
     /* A fixed slot on another rank still makes the whole split cone a section. */
-    initialize_split_cone_infeasibility_type(state, type);
-    ALLOC_AND_COPY(state->cones.infeasibility_type, type, bytes);
+    initialize_split_cone_coordinate_type(state, type);
+    ALLOC_AND_COPY(state->cones.coordinate_type, type, bytes);
     free(type);
 }
 
@@ -495,7 +492,7 @@ static void initialize_cone_runtime(pdhg_solver_state_t *state, const qp_problem
     bool has_global_cones = working_problem->cones.num_cones > 0 || state->cones.split != NULL ||
         pdhcg_get_global_num_cones(state->grid_context) > 0;
     state->has_variable_cones = has_global_cones;
-    initialize_infeasibility_cone_type(state, &working_problem->cones);
+    initialize_cone_coordinate_type(state, &working_problem->cones);
 
     if (working_problem->cones.is_fixed)
     {
@@ -638,9 +635,10 @@ pdhg_solver_state_t *initialize_solver_state(const pdhg_parameters_t *params,
     DEVICE_CHECK(pdhcg_device_synchronize());
     state->rescaling_time_sec = monotonic_time_seconds() - start_rescaling;
 
-    /* Store [x; y] contiguously for the combined linearized SpMV. */
-    ALLOC_ZERO(state->current_primal_solution, var_bytes + con_bytes);
-    state->current_dual_solution = state->current_primal_solution + n_vars;
+    /* Share [x; padding; y] storage, keeping y 16-byte aligned for cuSPARSE. */
+    size_t dual_offset = (size_t)n_vars + (n_cons > 0 ? n_vars % 2 : 0);
+    ALLOC_ZERO(state->current_primal_solution, (dual_offset + (size_t)n_cons) * sizeof(double));
+    state->current_dual_solution = state->current_primal_solution + dual_offset;
     ALLOC_ZERO(state->pdhg_primal_solution, var_bytes);
     ALLOC_ZERO(state->reflected_primal_solution, var_bytes);
     int rank = quadratic_type_has_lowrank_component(state->quadratic_objective_term->quad_obj_type)
@@ -824,7 +822,7 @@ pdhg_solver_state_t *initialize_solver_state(const pdhg_parameters_t *params,
     initialize_cone_runtime(state, working_problem);
     if (state->has_variable_cones)
     {
-        project_cone_runtime(state, &state->cones, state->initial_primal_solution, state->cones.projection_workspace);
+        project_cone_runtime(state, &state->cones, state->initial_primal_solution, NULL, state->cones.projection_workspace, NULL);
     }
     if (state->num_variables > 0)
     {
@@ -1083,8 +1081,8 @@ void pdhg_solver_state_free(pdhg_solver_state_t *state)
             DEVICE_CHECK(pdhcg_device_free(runtime->power_alpha));
         if (runtime->is_fixed)
             DEVICE_CHECK(pdhcg_device_free(runtime->is_fixed));
-        if (runtime->infeasibility_type)
-            DEVICE_CHECK(pdhcg_device_free(runtime->infeasibility_type));
+        if (runtime->coordinate_type)
+            DEVICE_CHECK(pdhcg_device_free(runtime->coordinate_type));
         if (runtime->buckets)
             free(runtime->buckets);
         if (runtime->projection_workspace)

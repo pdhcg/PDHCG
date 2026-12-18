@@ -75,12 +75,12 @@ static int compare_primal_projection(int k, double s, double t)
     CUDA_CHECK(cudaMemset(d_grid_workspace, 0, sizeof(double)));
 
     project_rotated_soc_warp_kernel<<<1, THREADS_PER_BLOCK>>>(
-        d_warp, d_scaling, d_warp_workspace, d_start, d_vdim, NULL, 1);
+        d_warp, NULL, NULL, d_scaling, d_warp_workspace, d_start, d_vdim, NULL, 1);
     project_rotated_soc_grid_reduce_kernel<<<blocks_per_cone, THREADS_PER_BLOCK>>>(
         d_grid, d_grid_workspace, d_start, d_vdim, 1, blocks_per_cone);
-    project_rotated_soc_grid_finalize_kernel<<<1, THREADS_PER_BLOCK>>>(d_grid, d_grid_workspace, d_start, d_vdim, 1);
+    project_rotated_soc_grid_finalize_kernel<<<1, THREADS_PER_BLOCK>>>(d_grid, NULL, NULL, d_grid_workspace, d_start, d_vdim, 1);
     project_rotated_soc_grid_apply_kernel<<<blocks_per_cone, THREADS_PER_BLOCK>>>(
-        d_grid, d_grid_workspace, d_start, d_vdim, 1, blocks_per_cone);
+        d_grid, NULL, NULL, d_grid_workspace, d_start, d_vdim, 1, blocks_per_cone);
     CUDA_CHECK(cudaGetLastError());
     CUDA_CHECK(cudaDeviceSynchronize());
 
@@ -215,25 +215,19 @@ static int compare_vector_updates(int k)
     const int n = k + 2;
     const int blocks_per_cone = PDHCG_LARGE_CONE_BLOCKS_PER_CONE;
     const size_t bytes = (size_t)n * sizeof(double);
-    double *current = (double *)malloc(bytes);
-    double *pdhg = (double *)malloc(bytes);
     double *objective = (double *)malloc(bytes);
     double *dual_product = (double *)malloc(bytes);
     double *thread_result = (double *)malloc(bytes);
     double *grid_result = (double *)malloc(bytes);
-    if (!current || !pdhg || !objective || !dual_product || !thread_result || !grid_result)
+    if (!objective || !dual_product || !thread_result || !grid_result)
         return 0;
 
     for (int i = 0; i < n; ++i)
     {
-        current[i] = (double)((i % 19) - 9) * 0.02;
-        pdhg[i] = (double)((i % 23) - 11) * 0.03;
         objective[i] = (double)((i % 29) - 14) * 0.04;
         dual_product[i] = (double)((i % 31) - 15) * 0.01;
     }
 
-    double *d_current = NULL;
-    double *d_pdhg = NULL;
     double *d_objective = NULL;
     double *d_dual_product = NULL;
     double *d_thread_result = NULL;
@@ -242,37 +236,16 @@ static int compare_vector_updates(int k)
     int *d_vdim = NULL;
     int start = 0;
 
-    CUDA_CHECK(cudaMalloc(&d_current, bytes));
-    CUDA_CHECK(cudaMalloc(&d_pdhg, bytes));
     CUDA_CHECK(cudaMalloc(&d_objective, bytes));
     CUDA_CHECK(cudaMalloc(&d_dual_product, bytes));
     CUDA_CHECK(cudaMalloc(&d_thread_result, bytes));
     CUDA_CHECK(cudaMalloc(&d_grid_result, bytes));
     CUDA_CHECK(cudaMalloc(&d_start, sizeof(int)));
     CUDA_CHECK(cudaMalloc(&d_vdim, sizeof(int)));
-    CUDA_CHECK(cudaMemcpy(d_current, current, bytes, cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_pdhg, pdhg, bytes, cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(d_objective, objective, bytes, cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(d_dual_product, dual_product, bytes, cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(d_start, &start, sizeof(int), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(d_vdim, &k, sizeof(int), cudaMemcpyHostToDevice));
-
-    recompute_reflected_at_cone_kernel<<<1, THREADS_PER_BLOCK>>>(
-        d_thread_result, d_pdhg, d_current, d_start, d_vdim, 1);
-    recompute_reflected_at_cone_grid_kernel<<<blocks_per_cone, THREADS_PER_BLOCK>>>(
-        d_grid_result, d_pdhg, d_current, d_start, d_vdim, 1, blocks_per_cone);
-    CUDA_CHECK(cudaGetLastError());
-    CUDA_CHECK(cudaDeviceSynchronize());
-    CUDA_CHECK(cudaMemcpy(thread_result, d_thread_result, bytes, cudaMemcpyDeviceToHost));
-    CUDA_CHECK(cudaMemcpy(grid_result, d_grid_result, bytes, cudaMemcpyDeviceToHost));
-    double reflected_error = max_abs_difference(thread_result, grid_result, n);
-
-    recompute_reflected_at_cone_warp_kernel<<<1, THREADS_PER_BLOCK>>>(
-        d_grid_result, d_pdhg, d_current, d_start, d_vdim, 1);
-    CUDA_CHECK(cudaGetLastError());
-    CUDA_CHECK(cudaDeviceSynchronize());
-    CUDA_CHECK(cudaMemcpy(grid_result, d_grid_result, bytes, cudaMemcpyDeviceToHost));
-    double reflected_warp_error = max_abs_difference(thread_result, grid_result, n);
 
     set_cone_dual_slack_kernel<<<1, THREADS_PER_BLOCK>>>(
         d_thread_result, d_objective, d_dual_product, d_start, d_vdim, 1);
@@ -291,24 +264,18 @@ static int compare_vector_updates(int k)
     CUDA_CHECK(cudaMemcpy(grid_result, d_grid_result, bytes, cudaMemcpyDeviceToHost));
     double slack_warp_error = max_abs_difference(thread_result, grid_result, n);
 
-    int pass = reflected_error == 0.0 && reflected_warp_error == 0.0 && slack_error == 0.0 && slack_warp_error == 0.0;
-    printf("large RSOC vector updates grid=(%.3e, %.3e) warp=(%.3e, %.3e): %s\n",
-           reflected_error,
+    int pass = slack_error == 0.0 && slack_warp_error == 0.0;
+    printf("large RSOC dual slack grid=%.3e warp=%.3e: %s\n",
            slack_error,
-           reflected_warp_error,
            slack_warp_error,
            pass ? "PASS" : "FAIL");
 
-    CUDA_CHECK(cudaFree(d_current));
-    CUDA_CHECK(cudaFree(d_pdhg));
     CUDA_CHECK(cudaFree(d_objective));
     CUDA_CHECK(cudaFree(d_dual_product));
     CUDA_CHECK(cudaFree(d_thread_result));
     CUDA_CHECK(cudaFree(d_grid_result));
     CUDA_CHECK(cudaFree(d_start));
     CUDA_CHECK(cudaFree(d_vdim));
-    free(current);
-    free(pdhg);
     free(objective);
     free(dual_product);
     free(thread_result);

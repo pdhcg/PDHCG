@@ -39,8 +39,14 @@ static const cone_kernel_ops_t *const cone_kernel_ops_by_type[NUM_CONE_TYPES] = 
     NULL,
 };
 
-void project_cone_runtime(pdhg_solver_state_t *state, cone_runtime_t *runtime, double *vector, double *workspace)
+void project_cone_runtime(pdhg_solver_state_t *state,
+                          cone_runtime_t *runtime,
+                          double *vector,
+                          double *reflected_primal,
+                          double *workspace,
+                          void *stream)
 {
+    const double *current_primal = reflected_primal ? state->current_primal_solution : NULL;
     const double *coordinate_rescaling =
         runtime->axis == CONE_AXIS_VARIABLE ? state->variable_rescaling : runtime->coordinate_rescaling;
     for (int b = 0; b < runtime->num_buckets; ++b)
@@ -48,24 +54,28 @@ void project_cone_runtime(pdhg_solver_state_t *state, cone_runtime_t *runtime, d
         const cone_bucket_t *bk = &runtime->buckets[b];
         const double *pa = runtime->power_alpha ? runtime->power_alpha + bk->offset : NULL;
         cone_kernel_ops_by_type[bk->type]->project[bk->method](vector,
+                                                               reflected_primal,
+                                                               current_primal,
                                                                coordinate_rescaling,
                                                                workspace + PDHCG_CONE_WORKSPACE_STRIDE * bk->offset,
                                                                runtime->start_idx + bk->offset,
                                                                runtime->v_dim + bk->offset,
                                                                pa,
                                                                runtime->is_fixed,
-                                                               bk->count);
+                                                               bk->count,
+                                                               stream);
     }
-    project_psd_cones(runtime->psd, vector);
-    project_split_cones(state, runtime, vector);
+    project_psd_cones(runtime->psd, vector, reflected_primal, current_primal, stream);
+    project_split_cones(state, runtime, vector, reflected_primal);
 }
 
-void project_cone_runtime_diag_q(pdhg_solver_state_t *state, cone_runtime_t *runtime, double primal_step_size)
+void project_cone_runtime_diag_q(pdhg_solver_state_t *state,
+                                 cone_runtime_t *runtime,
+                                 double *reflected_primal,
+                                 void *stream)
 {
     const double *Q_diag = state->quadratic_objective_term->diagonal_objective_matrix;
     double *pdhg_primal = state->pdhg_primal_solution;
-    double *reflected_primal = state->reflected_primal_solution;
-    const double *current_primal = state->current_primal_solution;
 
     for (int b = 0; b < runtime->num_buckets; ++b)
     {
@@ -73,20 +83,20 @@ void project_cone_runtime_diag_q(pdhg_solver_state_t *state, cone_runtime_t *run
         const double *pa = runtime->power_alpha ? runtime->power_alpha + bk->offset : NULL;
         cone_kernel_ops_by_type[bk->type]->project_diag_q[bk->method](pdhg_primal,
                                                                       reflected_primal,
-                                                                      current_primal,
+                                                                      reflected_primal ? state->current_primal_solution : NULL,
                                                                       state->variable_rescaling,
                                                                       Q_diag,
-                                                                      primal_step_size,
+                                                                      state->d_primal_step_size,
                                                                       runtime->projection_workspace +
                                                                           PDHCG_CONE_WORKSPACE_STRIDE * bk->offset,
                                                                       runtime->start_idx + bk->offset,
                                                                       runtime->v_dim + bk->offset,
                                                                       pa,
                                                                       runtime->is_fixed,
-                                                                      bk->count);
+                                                                      bk->count,
+                                                                      stream);
     }
-    project_split_cones(state, runtime, pdhg_primal);
-    recompute_split_cone_reflected(state, reflected_primal, pdhg_primal, current_primal);
+    project_split_cones(state, runtime, pdhg_primal, reflected_primal);
 }
 
 void compute_cone_dual_residual(pdhg_solver_state_t *state, const double *effective_obj)
@@ -117,27 +127,6 @@ void compute_cone_dual_residual(pdhg_solver_state_t *state, const double *effect
     compute_psd_cone_dual_residual(
         state->cones.psd, state->dual_residual, effective_obj, state->dual_product, state->variable_rescaling);
     compute_split_cone_dual_residual(state, effective_obj);
-}
-
-void recompute_cone_reflection(pdhg_solver_state_t *state)
-{
-    for (int b = 0; b < state->cones.num_buckets; ++b)
-    {
-        const cone_bucket_t *bk = &state->cones.buckets[b];
-        launch_cone_reflection(bk->method,
-                               state->reflected_primal_solution,
-                               state->pdhg_primal_solution,
-                               state->current_primal_solution,
-                               state->cones.start_idx + bk->offset,
-                               state->cones.v_dim + bk->offset,
-                               bk->count);
-    }
-    recompute_psd_cone_reflection(state->cones.psd,
-                                  state->reflected_primal_solution,
-                                  state->pdhg_primal_solution,
-                                  state->current_primal_solution);
-    recompute_split_cone_reflected(
-        state, state->reflected_primal_solution, state->pdhg_primal_solution, state->current_primal_solution);
 }
 
 void set_cone_dual_slack(pdhg_solver_state_t *state, const double *effective_obj)

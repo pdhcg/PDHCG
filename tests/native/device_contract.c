@@ -446,7 +446,7 @@ static void cone_scaling_and_primal(void)
 static void psd_projection(void)
 {
     int starts[9], orders[9];
-    double point[27] = {0}, expected[27], got[27];
+    double point[27] = {0}, expected[27], current[27], got[27];
     for (int k = 0; k < 9; ++k)
     {
         starts[k] = k * 3;
@@ -455,18 +455,30 @@ static void psd_projection(void)
         expected[k * 3] = expected[k * 3 + 2] = 1;
         expected[k * 3 + 1] = sqrt(2.0);
     }
+    for (int i = 0; i < 27; ++i)
+        current[i] = 0.25 * (i + 1);
     double *v = device_buffer(point, sizeof(point));
+    double *old = device_buffer(current, sizeof(current));
+    double *reflected = filled_buffer(27, NAN);
     psd_projection_runtime_t *runtime = create_psd_projection_runtime(starts, orders, 9, 0);
-    project_psd_cones(runtime, v);
-    download(got, v, sizeof(got));
-    for (int i = 0; i < 27; ++i)
-        near(got[i], expected[i]);
-    project_psd_cones(runtime, v);
-    download(got, v, sizeof(got));
-    for (int i = 0; i < 27; ++i)
-        near(got[i], expected[i]);
+    for (int repeat = 0; repeat < 2; ++repeat)
+    {
+        project_psd_cones(runtime, v, repeat ? NULL : reflected, repeat ? NULL : old, NULL);
+        download(got, v, sizeof(got));
+        for (int i = 0; i < 27; ++i)
+            near(got[i], expected[i]);
+        download(got, reflected, sizeof(got));
+        for (int i = 0; i < 27; ++i)
+            near(got[i], 2.0 * expected[i] - current[i]);
+        download(got, old, sizeof(got));
+        for (int i = 0; i < 27; ++i)
+            if (got[i] != current[i])
+                abort();
+    }
     free_psd_projection_runtime(runtime);
     check(pdhcg_device_free(v));
+    check(pdhcg_device_free(old));
+    check(pdhcg_device_free(reflected));
 }
 int main(void)
 {

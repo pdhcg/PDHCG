@@ -162,6 +162,7 @@ static int run_mask(cone_type_t type, int mask, int diagonal_q, int use_block)
     double *d_current = nullptr;
     double *d_scale = nullptr;
     double *d_q = nullptr;
+    double *d_tau = nullptr;
     double *d_warm = nullptr;
     int *d_start = nullptr;
     int *d_dim = nullptr;
@@ -177,7 +178,8 @@ static int run_mask(cone_type_t type, int mask, int diagonal_q, int use_block)
     if (diagonal_q)
         ok &= cuda_ok(cudaMalloc(&d_reflected, 3 * sizeof(double)), "cudaMalloc(reflected)") &&
             cuda_ok(cudaMalloc(&d_current, 3 * sizeof(double)), "cudaMalloc(current)") &&
-            cuda_ok(cudaMalloc(&d_q, 3 * sizeof(double)), "cudaMalloc(q)");
+            cuda_ok(cudaMalloc(&d_q, 3 * sizeof(double)), "cudaMalloc(q)") &&
+            cuda_ok(cudaMalloc(&d_tau, sizeof(double)), "cudaMalloc(tau)");
     if (!ok)
         goto cleanup;
 
@@ -189,7 +191,8 @@ static int run_mask(cone_type_t type, int mask, int diagonal_q, int use_block)
         cuda_ok(cudaMemset(d_warm, 0, sizeof(double)), "clear warm");
     if (diagonal_q)
         ok &= cuda_ok(cudaMemcpy(d_current, input, sizeof(input), cudaMemcpyHostToDevice), "copy current") &&
-            cuda_ok(cudaMemcpy(d_q, q_diag, sizeof(q_diag), cudaMemcpyHostToDevice), "copy q");
+            cuda_ok(cudaMemcpy(d_q, q_diag, sizeof(q_diag), cudaMemcpyHostToDevice), "copy q") &&
+            cuda_ok(cudaMemcpy(d_tau, &tau, sizeof(tau), cudaMemcpyHostToDevice), "copy tau");
     if (!ok)
         goto cleanup;
 
@@ -199,48 +202,48 @@ static int run_mask(cone_type_t type, int mask, int diagonal_q, int use_block)
         {
             if (use_block)
                 project_standard_soc_block_kernel<<<1, 256>>>(
-                    d_point, d_scale, NULL, 0.0, d_warm, d_start, d_dim, d_fixed, 1);
+                    d_point, NULL, NULL, d_scale, NULL, NULL, d_warm, d_start, d_dim, d_fixed, 1);
             else
-                project_standard_soc_kernel<<<1, 1>>>(d_point, d_scale, d_warm, d_start, d_dim, d_fixed, 1);
+                project_standard_soc_kernel<<<1, 1>>>(d_point, NULL, NULL, d_scale, d_warm, d_start, d_dim, d_fixed, 1);
         }
         else if (type == CONE_ROTATED_SOC)
         {
             if (use_block)
                 project_rotated_soc_block_kernel<<<1, 256>>>(
-                    d_point, d_scale, NULL, 0.0, d_warm, d_start, d_dim, d_fixed, 1);
+                    d_point, NULL, NULL, d_scale, NULL, NULL, d_warm, d_start, d_dim, d_fixed, 1);
             else
-                project_rotated_soc_kernel<<<1, 1>>>(d_point, d_scale, d_warm, d_start, d_dim, d_fixed, 1);
+                project_rotated_soc_kernel<<<1, 1>>>(d_point, NULL, NULL, d_scale, d_warm, d_start, d_dim, d_fixed, 1);
         }
         else
-            project_exp_cone_kernel<<<1, 1>>>(d_point, d_scale, d_warm, d_start, d_dim, d_fixed, 1);
+            project_exp_cone_kernel<<<1, 1>>>(d_point, NULL, NULL, d_scale, d_warm, d_start, d_dim, d_fixed, 1);
     }
     else if (type == CONE_STANDARD_SOC)
     {
         if (use_block)
         {
             project_standard_soc_block_kernel<<<1, 256>>>(
-                d_point, d_scale, d_q, tau, d_warm, d_start, d_dim, d_fixed, 1);
-            recompute_reflected_at_cone_block_kernel<<<1, 256>>>(d_reflected, d_point, d_current, d_start, d_dim, 1);
+                d_point, d_reflected, d_current, d_scale, d_q, d_tau, d_warm, d_start, d_dim, d_fixed, 1);
+
         }
         else
             project_standard_soc_diag_q_kernel<<<1, 1>>>(
-                d_point, d_reflected, d_current, d_scale, d_q, tau, d_warm, d_start, d_dim, d_fixed, 1);
+                d_point, d_reflected, d_current, d_scale, d_q, d_tau, d_warm, d_start, d_dim, d_fixed, 1);
     }
     else if (type == CONE_ROTATED_SOC)
     {
         if (use_block)
         {
             project_rotated_soc_block_kernel<<<1, 256>>>(
-                d_point, d_scale, d_q, tau, d_warm, d_start, d_dim, d_fixed, 1);
-            recompute_reflected_at_cone_block_kernel<<<1, 256>>>(d_reflected, d_point, d_current, d_start, d_dim, 1);
+                d_point, d_reflected, d_current, d_scale, d_q, d_tau, d_warm, d_start, d_dim, d_fixed, 1);
+
         }
         else
             project_rotated_soc_diag_q_kernel<<<1, 1>>>(
-                d_point, d_reflected, d_current, d_scale, d_q, tau, d_warm, d_start, d_dim, d_fixed, 1);
+                d_point, d_reflected, d_current, d_scale, d_q, d_tau, d_warm, d_start, d_dim, d_fixed, 1);
     }
     else
         project_exp_cone_diag_q_kernel<<<1, 1>>>(
-            d_point, d_reflected, d_current, d_scale, d_q, tau, d_warm, d_start, d_dim, d_fixed, 1);
+            d_point, d_reflected, d_current, d_scale, d_q, d_tau, d_warm, d_start, d_dim, d_fixed, 1);
     ok &= cuda_ok(cudaGetLastError(), "projection launch") && cuda_ok(cudaDeviceSynchronize(), "projection sync");
 
     double projected_scaled[3];
@@ -329,6 +332,7 @@ cleanup:
     cudaFree(d_current);
     cudaFree(d_scale);
     cudaFree(d_q);
+    cudaFree(d_tau);
     cudaFree(d_warm);
     cudaFree(d_start);
     cudaFree(d_dim);
@@ -467,6 +471,7 @@ static int compare_parallel_projection(cone_type_t type, int diagonal_q, int sec
     double *d_serial = nullptr;
     double *d_scale = nullptr;
     double *d_q = nullptr;
+    double *d_tau = nullptr;
     double *d_warm_block = nullptr;
     double *d_warm_serial = nullptr;
     double *d_reflected = nullptr;
@@ -479,6 +484,7 @@ static int compare_parallel_projection(cone_type_t type, int diagonal_q, int sec
         cuda_ok(cudaMalloc(&d_serial, (size_t)length * sizeof(double)), "large cudaMalloc(serial)") &&
         cuda_ok(cudaMalloc(&d_scale, (size_t)length * sizeof(double)), "large cudaMalloc(scale)") &&
         cuda_ok(cudaMalloc(&d_q, (size_t)length * sizeof(double)), "large cudaMalloc(q)") &&
+        cuda_ok(cudaMalloc(&d_tau, sizeof(double)), "large cudaMalloc(tau)") &&
         cuda_ok(cudaMalloc(&d_warm_block, PDHCG_CONE_WORKSPACE_STRIDE * sizeof(double)),
                 "large cudaMalloc(warm block)") &&
         cuda_ok(cudaMalloc(&d_warm_serial, sizeof(double)), "large cudaMalloc(warm serial)") &&
@@ -501,6 +507,7 @@ static int compare_parallel_projection(cone_type_t type, int diagonal_q, int sec
                 "large copy scale") &&
         cuda_ok(cudaMemcpy(d_q, q_diag.data(), (size_t)length * sizeof(double), cudaMemcpyHostToDevice),
                 "large copy q") &&
+        cuda_ok(cudaMemcpy(d_tau, &tau, sizeof(tau), cudaMemcpyHostToDevice), "large copy tau") &&
         cuda_ok(cudaMemcpy(d_start, &start, sizeof(start), cudaMemcpyHostToDevice), "large copy start") &&
         cuda_ok(cudaMemcpy(d_dim, &k, sizeof(k), cudaMemcpyHostToDevice), "large copy dim") &&
         cuda_ok(cudaMemset(d_warm_block, 0, PDHCG_CONE_WORKSPACE_STRIDE * sizeof(double)), "large clear warm block") &&
@@ -520,7 +527,7 @@ static int compare_parallel_projection(cone_type_t type, int diagonal_q, int sec
             initialize_standard_soc_grid_weighted_kernel<<<blocks_per_cone, 256>>>(d_block,
                                                                                    d_scale,
                                                                                    diagonal_q ? d_q : NULL,
-                                                                                   diagonal_q ? tau : 0.0,
+                                                                                   diagonal_q ? d_tau : NULL,
                                                                                    d_warm_block,
                                                                                    d_start,
                                                                                    d_dim,
@@ -530,7 +537,7 @@ static int compare_parallel_projection(cone_type_t type, int diagonal_q, int sec
             finalize_standard_soc_grid_weighted_initialization_kernel<<<1, 256>>>(d_block,
                                                                                   d_scale,
                                                                                   diagonal_q ? d_q : NULL,
-                                                                                  diagonal_q ? tau : 0.0,
+                                                                                  diagonal_q ? d_tau : NULL,
                                                                                   d_warm_block,
                                                                                   d_start,
                                                                                   d_dim,
@@ -542,7 +549,7 @@ static int compare_parallel_projection(cone_type_t type, int diagonal_q, int sec
                 reduce_standard_soc_grid_weighted_root_kernel<<<blocks_per_cone, 256>>>(d_block,
                                                                                         d_scale,
                                                                                         diagonal_q ? d_q : NULL,
-                                                                                        diagonal_q ? tau : 0.0,
+                                                                                        diagonal_q ? d_tau : NULL,
                                                                                         d_warm_block,
                                                                                         d_start,
                                                                                         d_dim,
@@ -550,12 +557,14 @@ static int compare_parallel_projection(cone_type_t type, int diagonal_q, int sec
                                                                                         1,
                                                                                         blocks_per_cone);
                 finalize_standard_soc_grid_weighted_root_kernel<<<1, 256>>>(
-                    d_block, d_scale, diagonal_q ? d_q : NULL, diagonal_q ? tau : 0.0, d_warm_block, d_start, d_dim, 1);
+                    d_block, d_scale, diagonal_q ? d_q : NULL, diagonal_q ? d_tau : NULL,
+                    d_warm_block, d_start, d_dim, 1,
+                    iteration + 1 == PDHCG_CONE_GRID_ROOT_ITERATIONS);
             }
-            apply_standard_soc_grid_weighted_kernel<<<blocks_per_cone, 256>>>(d_block,
+            apply_standard_soc_grid_weighted_kernel<<<blocks_per_cone, 256>>>(d_block, NULL, NULL,
                                                                               d_scale,
                                                                               diagonal_q ? d_q : NULL,
-                                                                              diagonal_q ? tau : 0.0,
+                                                                              diagonal_q ? d_tau : NULL,
                                                                               d_warm_block,
                                                                               d_start,
                                                                               d_dim,
@@ -564,10 +573,10 @@ static int compare_parallel_projection(cone_type_t type, int diagonal_q, int sec
                                                                               blocks_per_cone);
         }
         else
-            project_standard_soc_block_kernel<<<1, 256>>>(d_block,
+            project_standard_soc_block_kernel<<<1, 256>>>(d_block, NULL, NULL,
                                                           d_scale,
                                                           diagonal_q ? d_q : NULL,
-                                                          diagonal_q ? tau : 0.0,
+                                                          diagonal_q ? d_tau : NULL,
                                                           d_warm_block,
                                                           d_start,
                                                           d_dim,
@@ -575,9 +584,9 @@ static int compare_parallel_projection(cone_type_t type, int diagonal_q, int sec
                                                           1);
         if (diagonal_q)
             project_standard_soc_diag_q_kernel<<<1, 1>>>(
-                d_serial, d_reflected, d_current, d_scale, d_q, tau, d_warm_serial, d_start, d_dim, d_fixed, 1);
+                d_serial, d_reflected, d_current, d_scale, d_q, d_tau, d_warm_serial, d_start, d_dim, d_fixed, 1);
         else
-            project_standard_soc_kernel<<<1, 1>>>(d_serial, d_scale, d_warm_serial, d_start, d_dim, d_fixed, 1);
+            project_standard_soc_kernel<<<1, 1>>>(d_serial, NULL, NULL, d_scale, d_warm_serial, d_start, d_dim, d_fixed, 1);
     }
     else
     {
@@ -588,7 +597,7 @@ static int compare_parallel_projection(cone_type_t type, int diagonal_q, int sec
             initialize_rotated_soc_grid_weighted_kernel<<<blocks_per_cone, 256>>>(d_block,
                                                                                   d_scale,
                                                                                   diagonal_q ? d_q : NULL,
-                                                                                  diagonal_q ? tau : 0.0,
+                                                                                  diagonal_q ? d_tau : NULL,
                                                                                   d_warm_block,
                                                                                   d_start,
                                                                                   d_dim,
@@ -598,7 +607,7 @@ static int compare_parallel_projection(cone_type_t type, int diagonal_q, int sec
             finalize_rotated_soc_grid_weighted_initialization_kernel<<<1, 256>>>(d_block,
                                                                                  d_scale,
                                                                                  diagonal_q ? d_q : NULL,
-                                                                                 diagonal_q ? tau : 0.0,
+                                                                                 diagonal_q ? d_tau : NULL,
                                                                                  d_warm_block,
                                                                                  d_start,
                                                                                  d_dim,
@@ -610,7 +619,7 @@ static int compare_parallel_projection(cone_type_t type, int diagonal_q, int sec
                 reduce_rotated_soc_grid_weighted_root_kernel<<<blocks_per_cone, 256>>>(d_block,
                                                                                        d_scale,
                                                                                        diagonal_q ? d_q : NULL,
-                                                                                       diagonal_q ? tau : 0.0,
+                                                                                       diagonal_q ? d_tau : NULL,
                                                                                        d_warm_block,
                                                                                        d_start,
                                                                                        d_dim,
@@ -620,18 +629,19 @@ static int compare_parallel_projection(cone_type_t type, int diagonal_q, int sec
                 finalize_rotated_soc_grid_weighted_root_kernel<<<1, 256>>>(d_block,
                                                                            d_scale,
                                                                            diagonal_q ? d_q : NULL,
-                                                                           diagonal_q ? tau : 0.0,
+                                                                           diagonal_q ? d_tau : NULL,
                                                                            d_warm_block,
                                                                            d_start,
                                                                            d_dim,
                                                                            d_fixed,
-                                                                           1);
+                                                                           1,
+                                                                           iteration + 1 == PDHCG_CONE_GRID_ROOT_ITERATIONS);
             }
             cudaMemset(d_warm_block + 1, 0, 2 * sizeof(double));
             reduce_rotated_soc_grid_axis_objective_kernel<<<blocks_per_cone, 256>>>(d_block,
                                                                                     d_scale,
                                                                                     diagonal_q ? d_q : NULL,
-                                                                                    diagonal_q ? tau : 0.0,
+                                                                                    diagonal_q ? d_tau : NULL,
                                                                                     d_warm_block,
                                                                                     d_start,
                                                                                     d_dim,
@@ -639,11 +649,12 @@ static int compare_parallel_projection(cone_type_t type, int diagonal_q, int sec
                                                                                     1,
                                                                                     blocks_per_cone);
             finalize_rotated_soc_grid_axis_objective_kernel<<<1, 256>>>(
-                d_block, d_scale, diagonal_q ? d_q : NULL, diagonal_q ? tau : 0.0, d_warm_block, d_start, d_dim, 1);
-            apply_rotated_soc_grid_weighted_kernel<<<blocks_per_cone, 256>>>(d_block,
+                d_block, d_scale, diagonal_q ? d_q : NULL, diagonal_q ? d_tau : NULL,
+                d_warm_block, d_start, d_dim, 1);
+            apply_rotated_soc_grid_weighted_kernel<<<blocks_per_cone, 256>>>(d_block, NULL, NULL,
                                                                              d_scale,
                                                                              diagonal_q ? d_q : NULL,
-                                                                             diagonal_q ? tau : 0.0,
+                                                                             diagonal_q ? d_tau : NULL,
                                                                              d_warm_block,
                                                                              d_start,
                                                                              d_dim,
@@ -652,10 +663,10 @@ static int compare_parallel_projection(cone_type_t type, int diagonal_q, int sec
                                                                              blocks_per_cone);
         }
         else
-            project_rotated_soc_block_kernel<<<1, 256>>>(d_block,
+            project_rotated_soc_block_kernel<<<1, 256>>>(d_block, NULL, NULL,
                                                          d_scale,
                                                          diagonal_q ? d_q : NULL,
-                                                         diagonal_q ? tau : 0.0,
+                                                         diagonal_q ? d_tau : NULL,
                                                          d_warm_block,
                                                          d_start,
                                                          d_dim,
@@ -663,9 +674,9 @@ static int compare_parallel_projection(cone_type_t type, int diagonal_q, int sec
                                                          1);
         if (diagonal_q)
             project_rotated_soc_diag_q_kernel<<<1, 1>>>(
-                d_serial, d_reflected, d_current, d_scale, d_q, tau, d_warm_serial, d_start, d_dim, d_fixed, 1);
+                d_serial, d_reflected, d_current, d_scale, d_q, d_tau, d_warm_serial, d_start, d_dim, d_fixed, 1);
         else
-            project_rotated_soc_kernel<<<1, 1>>>(d_serial, d_scale, d_warm_serial, d_start, d_dim, d_fixed, 1);
+            project_rotated_soc_kernel<<<1, 1>>>(d_serial, NULL, NULL, d_scale, d_warm_serial, d_start, d_dim, d_fixed, 1);
     }
     ok &= cuda_ok(cudaGetLastError(), "large projection launch") &&
         cuda_ok(cudaDeviceSynchronize(), "large projection sync");
@@ -683,6 +694,14 @@ static int compare_parallel_projection(cone_type_t type, int diagonal_q, int sec
         double norm2 = 0.0;
         for (int slot = 0; slot < length; ++slot)
         {
+            if (!std::isfinite(block[slot]) || !std::isfinite(serial[slot]))
+            {
+                std::fprintf(stderr, "%s projection returned a non-finite coordinate: type=%d diag=%d "
+                             "pattern=%d slot=%d\n", use_grid ? "grid" : "block", (int)type,
+                             diagonal_q, section_pattern, slot);
+                ok = 0;
+                break;
+            }
             max_error = std::fmax(max_error, std::fabs(block[slot] - serial[slot]) / (1.0 + std::fabs(serial[slot])));
             if (has_fixed_section && fixed[slot] && block[slot] != input[slot])
                 ok = 0;
@@ -716,6 +735,7 @@ cleanup:
     cudaFree(d_serial);
     cudaFree(d_scale);
     cudaFree(d_q);
+    cudaFree(d_tau);
     cudaFree(d_warm_block);
     cudaFree(d_warm_serial);
     cudaFree(d_reflected);
@@ -802,6 +822,12 @@ static int compare_large_affine_complementarity(void)
         double max_point_error = 0.0;
         for (int slot = 0; slot < length; ++slot)
         {
+            if (!std::isfinite(block_point[slot]) || !std::isfinite(grid_point[slot]))
+            {
+                std::fprintf(stderr, "large affine residual returned non-finite coordinate %d\n", slot);
+                ok = 0;
+                break;
+            }
             max_point_error = std::fmax(max_point_error, std::fabs(block_point[slot] - grid_point[slot]));
             max_point_error = std::fmax(max_point_error, std::fabs(grid_point[slot] + dual[slot]));
         }
@@ -809,7 +835,8 @@ static int compare_large_affine_complementarity(void)
         double complementarity_error =
             std::fmax(std::fabs(block_complementarity - expected), std::fabs(grid_complementarity - expected)) /
             (1.0 + expected);
-        if (max_point_error != 0.0 || complementarity_error > 2e-13)
+        if (!std::isfinite(block_complementarity) || !std::isfinite(grid_complementarity) ||
+            max_point_error != 0.0 || complementarity_error > 2e-13)
         {
             std::fprintf(stderr,
                          "large affine residual mismatch: point=%.3e complementarity=%.3e "

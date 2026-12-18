@@ -24,6 +24,8 @@ extern "C"
 {
 #endif
     __global__ void project_standard_soc_kernel(double *__restrict__ primal_solution,
+                                                double *__restrict__ reflected_primal,
+                                                const double *__restrict__ current_primal,
                                                 const double *__restrict__ variable_rescaling,
                                                 double *__restrict__ warm_start,
                                                 const int *__restrict__ start_idx,
@@ -32,6 +34,8 @@ extern "C"
                                                 int num_blocks);
 
     __global__ void project_standard_soc_warp_kernel(double *__restrict__ primal_solution,
+                                                     double *__restrict__ reflected_primal,
+                                                     const double *__restrict__ current_primal,
                                                      const double *__restrict__ variable_rescaling,
                                                      double *__restrict__ warm_start,
                                                      const int *__restrict__ start_idx,
@@ -40,9 +44,11 @@ extern "C"
                                                      int num_blocks);
 
     __global__ void project_standard_soc_block_kernel(double *__restrict__ primal_solution,
+                                                      double *__restrict__ reflected_primal,
+                                                      const double *__restrict__ current_primal,
                                                       const double *__restrict__ variable_rescaling,
                                                       const double *__restrict__ Q_diag,
-                                                      double tau,
+                                                      const double *primal_step_size,
                                                       double *__restrict__ warm_start,
                                                       const int *__restrict__ start_idx,
                                                       const int *__restrict__ v_dim,
@@ -52,7 +58,7 @@ extern "C"
     __global__ void initialize_standard_soc_grid_weighted_kernel(const double *__restrict__ primal_solution,
                                                                  const double *__restrict__ variable_rescaling,
                                                                  const double *__restrict__ Q_diag,
-                                                                 double tau,
+                                                                 const double *primal_step_size,
                                                                  double *__restrict__ workspace,
                                                                  const int *__restrict__ start_idx,
                                                                  const int *__restrict__ v_dim,
@@ -64,7 +70,7 @@ extern "C"
     finalize_standard_soc_grid_weighted_initialization_kernel(const double *__restrict__ primal_solution,
                                                               const double *__restrict__ variable_rescaling,
                                                               const double *__restrict__ Q_diag,
-                                                              double tau,
+                                                              const double *primal_step_size,
                                                               double *__restrict__ workspace,
                                                               const int *__restrict__ start_idx,
                                                               const int *__restrict__ v_dim,
@@ -74,7 +80,7 @@ extern "C"
     __global__ void reduce_standard_soc_grid_weighted_root_kernel(const double *__restrict__ primal_solution,
                                                                   const double *__restrict__ variable_rescaling,
                                                                   const double *__restrict__ Q_diag,
-                                                                  double tau,
+                                                                  const double *primal_step_size,
                                                                   double *__restrict__ workspace,
                                                                   const int *__restrict__ start_idx,
                                                                   const int *__restrict__ v_dim,
@@ -85,16 +91,19 @@ extern "C"
     __global__ void finalize_standard_soc_grid_weighted_root_kernel(double *__restrict__ primal_solution,
                                                                     const double *__restrict__ variable_rescaling,
                                                                     const double *__restrict__ Q_diag,
-                                                                    double tau,
+                                                                    const double *primal_step_size,
                                                                     double *__restrict__ workspace,
                                                                     const int *__restrict__ start_idx,
                                                                     const int *__restrict__ v_dim,
-                                                                    int num_cones);
+                                                                    int num_cones,
+                                                                    bool last_iteration);
 
     __global__ void apply_standard_soc_grid_weighted_kernel(double *__restrict__ primal_solution,
+                                                            double *__restrict__ reflected_primal,
+                                                            const double *__restrict__ current_primal,
                                                             const double *__restrict__ variable_rescaling,
                                                             const double *__restrict__ Q_diag,
-                                                            double tau,
+                                                            const double *primal_step_size,
                                                             const double *__restrict__ workspace,
                                                             const int *__restrict__ start_idx,
                                                             const int *__restrict__ v_dim,
@@ -110,12 +119,16 @@ extern "C"
                                                             int blocks_per_cone);
 
     __global__ void project_standard_soc_grid_finalize_kernel(double *__restrict__ primal_solution,
+                                                              double *__restrict__ reflected_primal,
+                                                              const double *__restrict__ current_primal,
                                                               double *__restrict__ workspace,
                                                               const int *__restrict__ start_idx,
                                                               const int *__restrict__ v_dim,
                                                               int num_cones);
 
     __global__ void project_standard_soc_grid_apply_kernel(double *__restrict__ primal_solution,
+                                                           double *__restrict__ reflected_primal,
+                                                           const double *__restrict__ current_primal,
                                                            const double *__restrict__ workspace,
                                                            const int *__restrict__ start_idx,
                                                            const int *__restrict__ v_dim,
@@ -179,7 +192,7 @@ extern "C"
                                                        const double *__restrict__ current_primal,
                                                        const double *__restrict__ variable_rescaling,
                                                        const double *__restrict__ Q_diag,
-                                                       double tau,
+                                                       const double *primal_step_size,
                                                        double *__restrict__ warm_start,
                                                        const int *__restrict__ start_idx,
                                                        const int *__restrict__ v_dim,

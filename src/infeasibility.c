@@ -33,7 +33,7 @@ static void project_row_recession(pdhg_solver_state_t *state, double *vector)
 {
     pdhcg_device_primal_infeasibility_project(
         vector, state->constraint_lower_bound, state->constraint_upper_bound, NULL, state->num_constraints);
-    project_cone_runtime(state, &state->affine_cones, vector, state->affine_cones.infeasibility_workspace);
+    project_cone_runtime(state, &state->affine_cones, vector, NULL, state->affine_cones.infeasibility_workspace, NULL);
 }
 
 static void project_dual_ray(pdhg_solver_state_t *state, bool conic_rows)
@@ -81,16 +81,16 @@ static void compute_variable_support(pdhg_solver_state_t *state)
                                                   state->pdhg_primal_solution,
                                                   state->variable_lower_bound,
                                                   state->variable_upper_bound,
-                                                  state->cones.infeasibility_type,
+                                                  state->cones.coordinate_type,
                                                   state->num_variables);
     project_cone_runtime(
-        state, &state->cones, state->infeasibility_dual_workspace, state->cones.infeasibility_workspace);
+        state, &state->cones, state->infeasibility_dual_workspace, NULL, state->cones.infeasibility_workspace, NULL);
     pdhcg_device_finish_infeasibility_projection(state->dual_product,
                                                  state->infeasibility_dual_workspace,
                                                  state->pdhg_primal_solution,
                                                  state->variable_lower_bound,
                                                  state->variable_upper_bound,
-                                                 state->cones.infeasibility_type,
+                                                 state->cones.coordinate_type,
                                                  state->variable_rescaling,
                                                  state->num_variables);
 }
@@ -145,12 +145,12 @@ static void evaluate_candidates(pdhg_solver_state_t *state)
     pdhcg_device_primal_infeasibility_project(state->delta_primal_solution,
                                               state->variable_lower_bound,
                                               state->variable_upper_bound,
-                                              state->cones.infeasibility_type,
+                                              state->cones.coordinate_type,
                                               state->num_variables);
     /* Pinned variable bounds first set fixed direction coordinates to zero;
        the same fixed-section projector then projects onto rec(C). */
     if (state->has_variable_cones)
-        project_cone_runtime(state, &state->cones, state->delta_primal_solution, state->cones.infeasibility_workspace);
+        project_cone_runtime(state, &state->cones, state->delta_primal_solution, NULL, state->cones.infeasibility_workspace, NULL);
     project_dual_ray(state, conic_rows);
 
     double primal_ray_inf_norm =
