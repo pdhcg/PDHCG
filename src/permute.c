@@ -139,13 +139,76 @@ static void compute_inv_perm(int n, const int *perm, int *inv_perm)
         inv_perm[perm[i]] = i;
 }
 
+void permute_problem_data(qp_problem_t *qp, const int *row_perm, const int *col_perm)
+{
+    if (!qp)
+        return;
+    int m = qp->num_constraints;
+    int n = qp->num_variables;
+    int *inv_col_perm = NULL;
+    if (col_perm)
+    {
+        permute_double_array(qp->objective_vector, n, col_perm);
+        permute_double_array(qp->variable_lower_bound, n, col_perm);
+        permute_double_array(qp->variable_upper_bound, n, col_perm);
+        permute_double_array(qp->primal_start, n, col_perm);
+        inv_col_perm = (int *)malloc((size_t)n * sizeof(int));
+        compute_inv_perm(n, col_perm, inv_col_perm);
+    }
+    if (row_perm)
+    {
+        permute_double_array(qp->constraint_lower_bound, m, row_perm);
+        permute_double_array(qp->constraint_upper_bound, m, row_perm);
+        permute_double_array(qp->affine_cone_offset, m, row_perm);
+        permute_double_array(qp->dual_start, m, row_perm);
+    }
+
+    if (qp->constraint_matrix && qp->constraint_matrix_num_nonzeros > 0)
+    {
+        if (row_perm)
+            permute_csr_rows_structural(qp->constraint_matrix, m, qp->constraint_matrix_num_nonzeros, row_perm);
+        if (col_perm)
+            col_permute_in_place(m,
+                                 qp->constraint_matrix->row_ptr,
+                                 qp->constraint_matrix->col_ind,
+                                 qp->constraint_matrix->val,
+                                 inv_col_perm);
+    }
+
+    if (col_perm && qp->objective_sparse_matrix && qp->objective_sparse_matrix_num_nonzeros > 0)
+    {
+        permute_csr_rows_structural(qp->objective_sparse_matrix, n, qp->objective_sparse_matrix_num_nonzeros, col_perm);
+        col_permute_in_place(n,
+                             qp->objective_sparse_matrix->row_ptr,
+                             qp->objective_sparse_matrix->col_ind,
+                             qp->objective_sparse_matrix->val,
+                             inv_col_perm);
+    }
+
+    if (col_perm && qp->objective_lowrank_matrix && qp->objective_lowrank_matrix_num_nonzeros > 0)
+    {
+        col_permute_in_place(qp->num_rank_lowrank_obj,
+                             qp->objective_lowrank_matrix->row_ptr,
+                             qp->objective_lowrank_matrix->col_ind,
+                             qp->objective_lowrank_matrix->val,
+                             inv_col_perm);
+    }
+
+    if (col_perm && qp->cones.is_fixed)
+    {
+        char *tmp = (char *)malloc((size_t)n * sizeof(char));
+        for (int i = 0; i < n; ++i)
+            tmp[i] = qp->cones.is_fixed[col_perm[i]];
+        memcpy(qp->cones.is_fixed, tmp, (size_t)n * sizeof(char));
+        free(tmp);
+    }
+    free(inv_col_perm);
+}
+
 bool permute_problem(qp_problem_t *qp, int *row_perm, int *col_perm)
 {
     if (!qp || (qp->num_constraints > 0 && !row_perm) || (qp->num_variables > 0 && !col_perm))
         return false;
-    int m = qp->num_constraints;
-    int n = qp->num_variables;
-
     if (!validate_cone_permutation(qp, col_perm))
     {
         fprintf(stderr, "Error: column permutation splits or reorders a cone block.\n");
@@ -157,75 +220,24 @@ bool permute_problem(qp_problem_t *qp, int *row_perm, int *col_perm)
         return false;
     }
 
-    permute_double_array(qp->objective_vector, n, col_perm);
-    permute_double_array(qp->variable_lower_bound, n, col_perm);
-    permute_double_array(qp->variable_upper_bound, n, col_perm);
-    if (qp->primal_start)
-        permute_double_array(qp->primal_start, n, col_perm);
+    permute_problem_data(qp, row_perm, col_perm);
 
-    permute_double_array(qp->constraint_lower_bound, m, row_perm);
-    permute_double_array(qp->constraint_upper_bound, m, row_perm);
-    permute_double_array(qp->affine_cone_offset, m, row_perm);
-    if (qp->dual_start)
-        permute_double_array(qp->dual_start, m, row_perm);
-
-    int *inv_row_perm = (int *)malloc((size_t)m * sizeof(int));
-    compute_inv_perm(m, row_perm, inv_row_perm);
-    for (int cone = 0; cone < qp->affine_cones.num_cones; ++cone)
+    if (qp->affine_cones.num_cones > 0)
     {
-        int old_start = qp->affine_cones.start_idx[cone];
-        qp->affine_cones.start_idx[cone] = inv_row_perm[old_start];
+        int *inverse = (int *)malloc((size_t)qp->num_constraints * sizeof(int));
+        compute_inv_perm(qp->num_constraints, row_perm, inverse);
+        for (int cone = 0; cone < qp->affine_cones.num_cones; ++cone)
+            qp->affine_cones.start_idx[cone] = inverse[qp->affine_cones.start_idx[cone]];
+        free(inverse);
     }
-
-    int *inv_col_perm = (int *)malloc(n * sizeof(int));
-    compute_inv_perm(n, col_perm, inv_col_perm);
-
-    if (qp->constraint_matrix && qp->constraint_matrix_num_nonzeros > 0)
-    {
-        permute_csr_rows_structural(qp->constraint_matrix, m, qp->constraint_matrix_num_nonzeros, row_perm);
-        col_permute_in_place(m,
-                             qp->constraint_matrix->row_ptr,
-                             qp->constraint_matrix->col_ind,
-                             qp->constraint_matrix->val,
-                             inv_col_perm);
-    }
-
-    if (qp->objective_sparse_matrix && qp->objective_sparse_matrix_num_nonzeros > 0)
-    {
-        permute_csr_rows_structural(qp->objective_sparse_matrix, n, qp->objective_sparse_matrix_num_nonzeros, col_perm);
-        col_permute_in_place(n,
-                             qp->objective_sparse_matrix->row_ptr,
-                             qp->objective_sparse_matrix->col_ind,
-                             qp->objective_sparse_matrix->val,
-                             inv_col_perm);
-    }
-
-    if (qp->objective_lowrank_matrix && qp->objective_lowrank_matrix_num_nonzeros > 0)
-    {
-        col_permute_in_place(qp->num_rank_lowrank_obj,
-                             qp->objective_lowrank_matrix->row_ptr,
-                             qp->objective_lowrank_matrix->col_ind,
-                             qp->objective_lowrank_matrix->val,
-                             inv_col_perm);
-    }
-
     if (qp->cones.num_cones > 0)
     {
+        int *inverse = (int *)malloc((size_t)qp->num_variables * sizeof(int));
+        compute_inv_perm(qp->num_variables, col_perm, inverse);
         for (int cone = 0; cone < qp->cones.num_cones; ++cone)
-            qp->cones.start_idx[cone] = inv_col_perm[qp->cones.start_idx[cone]];
-
-        if (qp->cones.is_fixed)
-        {
-            char *tmp = (char *)malloc((size_t)n * sizeof(char));
-            for (int i = 0; i < n; ++i)
-                tmp[i] = qp->cones.is_fixed[col_perm[i]];
-            memcpy(qp->cones.is_fixed, tmp, (size_t)n * sizeof(char));
-            free(tmp);
-        }
+            qp->cones.start_idx[cone] = inverse[qp->cones.start_idx[cone]];
+        free(inverse);
     }
-
-    free(inv_row_perm);
-    free(inv_col_perm);
     return true;
 }
 

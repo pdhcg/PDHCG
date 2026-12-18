@@ -15,8 +15,172 @@ limitations under the License.
 */
 
 #include "preprocess.h"
+#include "cone_utils.h"
 #include "distributed_interface.h"
+#include "pdhcg.h"
+#include "permute.h"
 #include "utils.h"
+#include <math.h>
+#include <string.h>
+
+static int small_psd_order(const qp_problem_t *problem)
+{
+    const cone_blocks_t *blocks[] = {&problem->cones, &problem->affine_cones};
+    int order = 0;
+    for (int side = 0; side < 2; ++side)
+        for (int cone = 0; cone < blocks[side]->num_cones; ++cone)
+            if (blocks[side]->type[cone] == CONE_PSD && blocks[side]->v_dim[cone] <= 2)
+            {
+                if (blocks[side]->v_dim[cone] == 2)
+                    return 2;
+                order = 1;
+            }
+    return order;
+}
+
+/* A scalar PSD slot becomes the bound [max(lb, 0), ub]; an empty interval would
+   pin the box projection outside ub, so reject it before solving. */
+static bool scalar_psd_bounds_consistent(const qp_problem_t *problem)
+{
+    const cone_blocks_t *blocks[] = {&problem->cones, &problem->affine_cones};
+    const double *lower[] = {problem->variable_lower_bound, problem->constraint_lower_bound};
+    const double *upper[] = {problem->variable_upper_bound, problem->constraint_upper_bound};
+    for (int side = 0; side < 2; ++side)
+        for (int cone = 0; cone < blocks[side]->num_cones; ++cone)
+        {
+            if (blocks[side]->type[cone] != CONE_PSD || blocks[side]->v_dim[cone] != 1)
+                continue;
+            int index = blocks[side]->start_idx[cone];
+            if (fmax(lower[side][index], 0.0) > upper[side][index])
+            {
+                fprintf(stderr,
+                        "Error: scalar PSD %s %d needs %g <= x <= %g; the problem is infeasible.\n",
+                        side == 0 ? "variable" : "row",
+                        index,
+                        fmax(lower[side][index], 0.0),
+                        upper[side][index]);
+                return false;
+            }
+        }
+    return true;
+}
+
+qp_problem_t *preprocess_conic_problem(const qp_problem_t *source)
+{
+    if (!source)
+        return NULL;
+    int order = small_psd_order(source);
+    if (order > 0 && !scalar_psd_bounds_consistent(source))
+        return NULL;
+    qp_problem_t *problem;
+    if (order == 2)
+        problem = deepcopy_problem(source);
+    else if (order == 1)
+    {
+        /* Scalar PSD only changes bounds and cone metadata; keep the matrices shared. */
+        problem = (qp_problem_t *)safe_malloc(sizeof(qp_problem_t));
+        *problem = *source;
+        size_t var_bytes = (size_t)source->num_variables * sizeof(double);
+        size_t con_bytes = (size_t)source->num_constraints * sizeof(double);
+        problem->variable_lower_bound = var_bytes ? (double *)safe_malloc(var_bytes) : NULL;
+        problem->constraint_lower_bound = con_bytes ? (double *)safe_malloc(con_bytes) : NULL;
+        if (var_bytes)
+            memcpy(problem->variable_lower_bound, source->variable_lower_bound, var_bytes);
+        if (con_bytes)
+            memcpy(problem->constraint_lower_bound, source->constraint_lower_bound, con_bytes);
+        memset(&problem->cones, 0, sizeof(cone_blocks_t));
+        memset(&problem->affine_cones, 0, sizeof(cone_blocks_t));
+        cone_blocks_clone(&problem->cones, &source->cones);
+        cone_blocks_clone(&problem->affine_cones, &source->affine_cones);
+    }
+    else
+        return (qp_problem_t *)source;
+
+    cone_blocks_t *blocks[] = {&problem->cones, &problem->affine_cones};
+    int *permutation[2] = {NULL, NULL};
+    for (int side = 0; side < 2; ++side)
+    {
+        cone_blocks_t *cones = blocks[side];
+        int length = side == 0 ? problem->num_variables : problem->num_constraints;
+        double *lower = side == 0 ? problem->variable_lower_bound : problem->constraint_lower_bound;
+        int retained = 0;
+        for (int cone = 0; cone < cones->num_cones; ++cone)
+        {
+            int start = cones->start_idx[cone];
+            if (cones->type[cone] == CONE_PSD && cones->v_dim[cone] == 1)
+            {
+                lower[start] = fmax(lower[start], 0.0);
+                continue;
+            }
+            if (cones->type[cone] == CONE_PSD && cones->v_dim[cone] == 2)
+            {
+                if (!permutation[side])
+                {
+                    permutation[side] = (int *)safe_malloc((size_t)length * sizeof(int));
+                    for (int index = 0; index < length; ++index)
+                        permutation[side][index] = index;
+                }
+                /* svec [a, sqrt(2)b, c] becomes RSOC [sqrt(2)b, a, c]. */
+                permutation[side][start] = start + 1;
+                permutation[side][start + 1] = start;
+                cones->type[cone] = CONE_ROTATED_SOC;
+                cones->v_dim[cone] = 1;
+            }
+            cones->start_idx[retained] = start;
+            cones->v_dim[retained] = cones->v_dim[cone];
+            cones->type[retained] = cones->type[cone];
+            if (cones->power_alpha)
+                cones->power_alpha[retained] = cones->power_alpha[cone];
+            ++retained;
+        }
+        cones->num_cones = retained;
+        if (!retained)
+            cone_blocks_free(cones);
+    }
+    permute_problem_data(problem, permutation[1], permutation[0]);
+    free(permutation[0]);
+    free(permutation[1]);
+    return problem;
+}
+
+void free_preprocessed_conic_problem(qp_problem_t *problem, const qp_problem_t *source)
+{
+    if (!problem || problem == source)
+        return;
+    if (small_psd_order(source) == 2)
+    {
+        qp_problem_free(problem);
+        return;
+    }
+    free(problem->variable_lower_bound);
+    free(problem->constraint_lower_bound);
+    cone_blocks_free(&problem->cones);
+    cone_blocks_free(&problem->affine_cones);
+    free(problem);
+}
+
+static void restore_psd_coordinates(double *values, const cone_blocks_t *cones)
+{
+    if (!values)
+        return;
+    for (int cone = 0; cone < cones->num_cones; ++cone)
+        if (cones->type[cone] == CONE_PSD && cones->v_dim[cone] == 2)
+        {
+            int start = cones->start_idx[cone];
+            double value = values[start];
+            values[start] = values[start + 1];
+            values[start + 1] = value;
+        }
+}
+
+void postprocess_conic_solution(pdhcg_result_t *result, const qp_problem_t *source)
+{
+    if (!result || !source)
+        return;
+    restore_psd_coordinates(result->primal_solution, &source->cones);
+    restore_psd_coordinates(result->reduced_cost, &source->cones);
+    restore_psd_coordinates(result->dual_solution, &source->affine_cones);
+}
 
 static void *copy_array_to_device(const void *source, size_t bytes)
 {

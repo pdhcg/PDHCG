@@ -209,3 +209,61 @@ void cone_blocks_free(cone_blocks_t *blocks)
     free(blocks->is_fixed);
     memset(blocks, 0, sizeof(*blocks));
 }
+
+static double violation(cone_type_t type, const double *u, int v_dim, double power_alpha, bool dual)
+{
+    int length = cone_length(type, v_dim);
+    if (type == CONE_PSD || length < 0)
+        return NAN;
+    for (int i = 0; i < length; ++i)
+        if (!isfinite(u[i]))
+            return INFINITY;
+
+    if (type == CONE_STANDARD_SOC)
+    {
+        /* Self-dual. Raise z to ||(v, w)||. */
+        double norm = 0.0;
+        for (int i = 0; i <= v_dim; ++i)
+            norm = hypot(norm, u[i]);
+        return fmax(norm - u[v_dim + 1], 0.0);
+    }
+    if (type == CONE_ROTATED_SOC)
+    {
+        /* Self-dual. Shift s and t by the least sigma with 2(s+sigma)(t+sigma) >= ||v||^2. */
+        double s = u[v_dim], t = u[v_dim + 1], norm = 0.0;
+        for (int i = 0; i < v_dim; ++i)
+            norm = hypot(norm, u[i]);
+        return fmax(0.5 * (hypot(s - t, sqrt(2.0) * norm) - (s + t)), 0.0);
+    }
+    if (type == CONE_EXPONENTIAL)
+    {
+        double a = u[0], b = u[1], c = u[2];
+        if (dual)
+        {
+            /* K* = cl{(a, b, c): a < 0, -a exp(b/a) <= e c}. Move onto the face
+               {a = 0, b >= 0, c >= 0}, or for a < 0 raise c to the boundary. */
+            double face = fmax(fabs(a), fmax(fmax(-b, -c), 0.0));
+            return a < 0.0 ? fmin(face, fmax(-a * exp(b / a - 1.0) - c, 0.0)) : face;
+        }
+        /* K = cl{(x, y, z): y > 0, y exp(x/y) <= z}. Move onto the face
+           {x <= 0, y = 0, z >= 0}, or for y > 0 raise z to the boundary. */
+        double face = fmax(fabs(b), fmax(fmax(a, -c), 0.0));
+        return b > 0.0 ? fmin(face, fmax(b * exp(a / b) - c, 0.0)) : face;
+    }
+    /* Power: K = {x^alpha y^(1-alpha) >= |z|, x, y >= 0}; K* is the same with
+       x/alpha and y/(1-alpha). Clip x and y at zero, then |z| at the bound. */
+    double x = fmax(u[0], 0.0) / (dual ? power_alpha : 1.0);
+    double y = fmax(u[1], 0.0) / (dual ? 1.0 - power_alpha : 1.0);
+    double bound = x > 0.0 && y > 0.0 ? exp(power_alpha * log(x) + (1.0 - power_alpha) * log(y)) : 0.0;
+    return fmax(fmax(-u[0], -u[1]), fmax(fabs(u[2]) - bound, 0.0));
+}
+
+double cone_violation(cone_type_t type, const double *u, int v_dim, double power_alpha)
+{
+    return violation(type, u, v_dim, power_alpha, false);
+}
+
+double dual_cone_violation(cone_type_t type, const double *u, int v_dim, double power_alpha)
+{
+    return violation(type, u, v_dim, power_alpha, true);
+}

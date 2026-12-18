@@ -34,6 +34,12 @@ extern "C"
     void cone_blocks_clone(cone_blocks_t *dst, const cone_blocks_t *src);
     void cone_blocks_free(cone_blocks_t *blocks);
 
+    /* Upper bounds on the inf-norm distance from u to the cone K and to its dual
+       K*, from an explicit point of the set; zero exactly on it. NAN for PSD,
+       which has no closed form. */
+    double cone_violation(cone_type_t type, const double *u, int v_dim, double power_alpha);
+    double dual_cone_violation(cone_type_t type, const double *u, int v_dim, double power_alpha);
+
 #ifdef __cplusplus
 }
 #endif

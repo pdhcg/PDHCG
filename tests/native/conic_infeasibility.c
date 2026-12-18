@@ -129,7 +129,7 @@ evaluate(const problem_t *data, int scaling, const double *primal, const double 
     upload(state->delta_dual_solution, dy, problem->num_constraints);
     upload(state->pdhg_primal_solution, anchor, data->n);
     upload(state->dual_slack, sentinel, data->n);
-    compute_infeasibility_information(state);
+    compute_infeasibility_information(state, 1e-7);
     termination_reason_t actual = check_infeasibility_criteria(state, 1e-7);
     if (actual != expected)
         fprintf(stderr,
@@ -166,7 +166,7 @@ evaluate(const problem_t *data, int scaling, const double *primal, const double 
                problem->num_constraints);
         state->primal_ray_linear_objective = state->max_primal_ray_infeasibility = 0;
         state->dual_ray_objective = state->max_dual_ray_infeasibility = 0;
-        compute_infeasibility_information(state);
+        compute_infeasibility_information(state, 1e-7);
         CHECK(check_infeasibility_criteria(state, 1e-7) == expected);
         CHECK(pdhcg_device_copy(
                   after, state->dual_slack, (size_t)data->n * sizeof(double), PDHCG_COPY_DEVICE_TO_HOST) == 0);
@@ -226,6 +226,14 @@ static void check_affine_certificates(const geometry_t *geometry, int scaling)
     /* Reversing the offset gives the explicit feasible point x=0. */
     memcpy(data.offset, geometry->ray, 3 * sizeof(double));
     evaluate(&data, scaling, zero, geometry->dual, TERMINATION_REASON_UNSPECIFIED);
+
+    /* With F = d in K, x = t stays feasible for all t >= 0 and c = -1 decreases
+       without bound: Fd and its projection both lie in K. */
+    memcpy(data.f, geometry->ray, 3 * sizeof(double));
+    data.c[0] = -1;
+    const double direction[] = {1};
+    evaluate(&data, scaling, direction, zero, TERMINATION_REASON_DUAL_INFEASIBLE);
+    data.c[0] = 0;
 
     /* Strongly nonuniform F: y_linear=-1 and y_cone=w exactly cancel
        stationarity in [w'F; F], with certificate objective 1. */

@@ -63,15 +63,6 @@ void pdhcg_device_initialize_cone_scaling_and_primal(pdhg_solver_state_t *state)
     }
 }
 
-void launch_cone_reflection(
-    cone_proj_method_t method, double *ref, const double *pr, const double *cur, const int *si, const int *vd, int n)
-{
-    (void)method;
-#pragma omp parallel for schedule(static) if (n >= 16)
-    for (int k = 0; k < n; ++k)
-        for (int i = si[k]; i < si[k] + vd[k] + 2; ++i)
-            ref[i] = 2 * pr[i] - cur[i];
-}
 void launch_cone_dual_slack(
     cone_proj_method_t method, double *slack, const double *obj, const double *dp, const int *si, const int *vd, int n)
 {

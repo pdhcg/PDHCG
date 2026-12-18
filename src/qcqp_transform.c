@@ -6,9 +6,16 @@ you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
         http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
 */
 
 #include "qcqp_transform.h"
+#include "cone_utils.h"
 #include "pdhcg.h"
 #include "utils.h"
 #include <math.h>
@@ -113,6 +120,7 @@ qp_problem_t *qcqp_to_socp_qp(const qp_problem_t *orig, cone_type_t default_type
     int n_orig = orig->num_variables;
     int m_orig = orig->num_constraints;
     int K = orig->num_quadratic_constraints;
+    int first_qc_cone = orig->cones.num_cones;
     const bool is_std = (default_type == CONE_STANDARD_SOC);
     const double SQRT2 = 1.4142135623730951;
 
@@ -238,7 +246,7 @@ qp_problem_t *qcqp_to_socp_qp(const qp_problem_t *orig, cone_type_t default_type
     long extras_per_block = is_std ? 2L : 1L;
     long nnz_ext = (long)orig->constraint_matrix_num_nonzeros + extras_per_block * (K - num_pin) + 2L * total_v +
         extras_per_block * (K - num_pin);
-    if (n_ext > INT32_MAX || m_ext > INT32_MAX || nnz_ext > INT32_MAX)
+    if (n_ext > INT32_MAX || m_ext > INT32_MAX || nnz_ext > INT32_MAX || first_qc_cone > INT32_MAX - K)
     {
         fprintf(stderr, "[qcqp_to_socp_qp] extended problem size overflows int32.\n");
         goto fail_free_blocks;
@@ -258,19 +266,27 @@ qp_problem_t *qcqp_to_socp_qp(const qp_problem_t *orig, cone_type_t default_type
     memcpy(out->variable_lower_bound, orig->variable_lower_bound, n_orig * sizeof(double));
     memcpy(out->variable_upper_bound, orig->variable_upper_bound, n_orig * sizeof(double));
 
-    out->cones.num_cones = K;
-    out->cones.start_idx = (int *)safe_malloc(K * sizeof(int));
-    out->cones.v_dim = (int *)safe_malloc(K * sizeof(int));
-    out->cones.type = (cone_type_t *)safe_malloc(K * sizeof(cone_type_t));
+    cone_blocks_clone(&out->cones, &orig->cones);
+    out->cones.num_cones = first_qc_cone + K;
+    size_t cone_count = (size_t)out->cones.num_cones;
+    out->cones.start_idx = (int *)safe_realloc(out->cones.start_idx, cone_count * sizeof(int));
+    out->cones.v_dim = (int *)safe_realloc(out->cones.v_dim, cone_count * sizeof(int));
+    out->cones.type = (cone_type_t *)safe_realloc(out->cones.type, cone_count * sizeof(cone_type_t));
+    if (out->cones.power_alpha)
+    {
+        out->cones.power_alpha = (double *)safe_realloc(out->cones.power_alpha, cone_count * sizeof(double));
+        memset(out->cones.power_alpha + first_qc_cone, 0, (size_t)K * sizeof(double));
+    }
     out->num_original_variables = n_orig;
     {
         long idx = n_orig;
         for (int i = 0; i < K; ++i)
         {
             int k = block_k[i];
-            out->cones.start_idx[i] = (int)idx;
-            out->cones.v_dim[i] = k;
-            out->cones.type[i] = default_type;
+            int cone = first_qc_cone + i;
+            out->cones.start_idx[cone] = (int)idx;
+            out->cones.v_dim[cone] = k;
+            out->cones.type[cone] = default_type;
             for (int m = 0; m < k; ++m)
             {
                 out->variable_lower_bound[idx] = -INFINITY;
@@ -366,7 +382,8 @@ qp_problem_t *qcqp_to_socp_qp(const qp_problem_t *orig, cone_type_t default_type
         }
         if (blk >= 0 && !blk_pin[blk])
         {
-            int aux0 = out->cones.start_idx[blk] + out->cones.v_dim[blk];
+            int cone = first_qc_cone + blk;
+            int aux0 = out->cones.start_idx[cone] + out->cones.v_dim[cone];
             col_ind_ext[dst] = aux0;
             val_ext[dst] = 1.0;
             dst++;
@@ -381,7 +398,7 @@ qp_problem_t *qcqp_to_socp_qp(const qp_problem_t *orig, cone_type_t default_type
     extra_row = m_orig;
     for (int i = 0; i < K; ++i)
     {
-        int v_start = out->cones.start_idx[i];
+        int v_start = out->cones.start_idx[first_qc_cone + i];
         for (int m = 0; m < block_k[i]; ++m)
         {
             int dst = row_ptr_ext[extra_row];
@@ -400,7 +417,8 @@ qp_problem_t *qcqp_to_socp_qp(const qp_problem_t *orig, cone_type_t default_type
             extra_row++;
             continue;
         }
-        int aux0 = out->cones.start_idx[i] + out->cones.v_dim[i];
+        int cone = first_qc_cone + i;
+        int aux0 = out->cones.start_idx[cone] + out->cones.v_dim[cone];
         int dst = row_ptr_ext[extra_row];
         if (is_std)
         {
@@ -495,16 +513,32 @@ qp_problem_t *qcqp_to_socp_qp(const qp_problem_t *orig, cone_type_t default_type
 
     out->num_quadratic_constraints = 0;
 
+    if (out->cones.is_fixed || num_pin > 0)
+    {
+        int previous_size = out->cones.fixed_mask_size;
+        out->cones.is_fixed = (char *)safe_realloc(out->cones.is_fixed, (size_t)n_ext * sizeof(char));
+        memset(out->cones.is_fixed + previous_size, 0, ((size_t)n_ext - previous_size) * sizeof(char));
+        out->cones.fixed_mask_size = (int)n_ext;
+    }
+    if (orig->primal_start || num_pin > 0)
+    {
+        out->primal_start = (double *)safe_calloc(n_ext, sizeof(double));
+        if (orig->primal_start)
+            memcpy(out->primal_start, orig->primal_start, (size_t)n_orig * sizeof(double));
+    }
+    if (orig->dual_start)
+    {
+        out->dual_start = (double *)safe_calloc(m_ext, sizeof(double));
+        memcpy(out->dual_start, orig->dual_start, (size_t)m_orig * sizeof(double));
+    }
     if (num_pin > 0)
     {
-        out->cones.fixed_mask_size = (int)n_ext;
-        out->cones.is_fixed = (char *)safe_calloc(n_ext, sizeof(char));
-        out->primal_start = (double *)safe_calloc(n_ext, sizeof(double));
         for (int i = 0; i < K; ++i)
         {
             if (!blk_pin[i])
                 continue;
-            int s_slot = out->cones.start_idx[i] + out->cones.v_dim[i];
+            int cone = first_qc_cone + i;
+            int s_slot = out->cones.start_idx[cone] + out->cones.v_dim[cone];
             int t_slot = s_slot + 1;
             out->cones.is_fixed[s_slot] = 1;
             out->cones.is_fixed[t_slot] = 1;

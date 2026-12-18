@@ -66,9 +66,11 @@ extern "C"
                                                            const double *var_ub,
                                                            int n,
                                                            double step_size);
+    /* Cone coordinates defer reflection until their projection completes. */
     void pdhcg_device_compute_lp_next_pdhg_primal_solution_major(const double *current_primal,
                                                                  double *pdhg_primal,
                                                                  double *reflected_primal,
+                                                                 const unsigned char *coordinate_type,
                                                                  const double *dual_product,
                                                                  const double *objective,
                                                                  const double *var_lb,
@@ -79,6 +81,7 @@ extern "C"
     void pdhcg_device_compute_diagonal_q_next_pdhg_primal_solution_major(const double *current_primal,
                                                                          double *pdhg_primal,
                                                                          double *reflected_primal,
+                                                                         const unsigned char *coordinate_type,
                                                                          double *objective_product,
                                                                          const double *dual_product,
                                                                          const double *objective,
@@ -166,6 +169,7 @@ extern "C"
     void pdhcg_device_primal_gradient_descent_kernel_major(const double *dual_product,
                                                            const double *current_primal_solution,
                                                            double *reflected_primal,
+                                                           const unsigned char *coordinate_type,
                                                            double *pdhg_primal_solution,
                                                            const double *objective_vector,
                                                            const double *objective_product,
@@ -218,10 +222,10 @@ extern "C"
                                                  const double *var_ub,
                                                  const double *d_alpha,
                                                  const int n_vars);
-    void pdhcg_device_primal_bb_final(const double *current_primal_solution,
-                                      const double *pdhg_primal_solution,
-                                      double *reflected_primal_solution,
-                                      const int n_vars);
+    void pdhcg_device_compute_primal_reflection(const double *current_primal_solution,
+                                                const double *pdhg_primal_solution,
+                                                double *reflected_primal_solution,
+                                                const int n_vars);
     void pdhcg_device_primal_gradient_descent_kernel_bb_init_precond(const double *dual_product,
                                                                      double *gradient,
                                                                      double *direction,

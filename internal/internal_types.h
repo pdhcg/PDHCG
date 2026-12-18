@@ -127,7 +127,7 @@ typedef struct
     int *v_dim;                           /* permuted by bucket */
     double *power_alpha;                  /* permuted by bucket; NULL if no power cones */
     char *is_fixed;                       /* NULL if no fixes */
-    unsigned char *infeasibility_type;    /* device [num_variables], variable side: 0 box, 1 cone, 2 fixed section */
+    unsigned char *coordinate_type;    /* device [num_variables], variable side: 0 box, 1 cone, 2 fixed section */
     double *projection_workspace;        /* device [PDHCG_CONE_WORKSPACE_STRIDE * num_blocks] */
     double *residual_workspace;          /* device [PDHCG_CONE_WORKSPACE_STRIDE * num_blocks] */
     double *infeasibility_workspace;     /* device [PDHCG_CONE_WORKSPACE_STRIDE * num_blocks] */
@@ -142,6 +142,9 @@ typedef struct
     bool has_psd_cones;
     psd_projection_runtime_t *psd;
     distributed_cone_split_t *split;
+    /* Host copy of the local blocks with no fixed slot, no finite bound and a
+       closed-form dual (not PSD), so rec(C)* = C* can be checked analytically. */
+    cone_blocks_t plain_blocks;
 } cone_runtime_t;
 
 typedef enum

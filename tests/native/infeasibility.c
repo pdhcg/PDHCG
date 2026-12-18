@@ -132,7 +132,7 @@ static void evaluate(pdhg_solver_state_t *state, const scaling_t *scaling, const
     upload(state->delta_primal_solution, scaled_primal);
     upload(state->delta_dual_solution, scaled_dual);
     upload(state->dual_slack, sentinel);
-    compute_infeasibility_information(state);
+    compute_infeasibility_information(state, 1e-10);
     CHECK(pdhcg_device_copy(after, state->dual_slack, sizeof(after), PDHCG_COPY_DEVICE_TO_HOST) == 0);
     CHECK(after[0] == sentinel[0] && after[1] == sentinel[1]);
 }

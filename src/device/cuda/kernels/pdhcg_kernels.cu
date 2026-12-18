@@ -249,6 +249,7 @@ void pdhcg_device_compute_lp_next_pdhg_primal_solution(const double *current_pri
 __global__ void compute_lp_next_pdhg_primal_solution_major_kernel(const double *current_primal,
                                                                   double *pdhg_primal,
                                                                   double *reflected_primal,
+                                                                  const unsigned char *coordinate_type,
                                                                   const double *dual_product,
                                                                   const double *objective,
                                                                   const double *var_lb,
@@ -263,7 +264,8 @@ __global__ void compute_lp_next_pdhg_primal_solution_major_kernel(const double *
         double current_primal_i = current_primal[i];
         double temp = current_primal_i - step_size * (objective[i] - dual_product[i]);
         double temp_proj = fmax(var_lb[i], fmin(temp, var_ub[i]));
-        reflected_primal[i] = 2.0 * temp_proj - current_primal_i;
+        if (!coordinate_type || coordinate_type[i] == 0)
+            reflected_primal[i] = 2.0 * temp_proj - current_primal_i;
         pdhg_primal[i] = temp_proj;
         dual_slack[i] = (temp_proj - temp) / step_size;
     }
@@ -272,6 +274,7 @@ __global__ void compute_lp_next_pdhg_primal_solution_major_kernel(const double *
 void pdhcg_device_compute_lp_next_pdhg_primal_solution_major(const double *current_primal,
                                                              double *pdhg_primal,
                                                              double *reflected_primal,
+                                                             const unsigned char *coordinate_type,
                                                              const double *dual_product,
                                                              const double *objective,
                                                              const double *var_lb,
@@ -286,6 +289,7 @@ void pdhcg_device_compute_lp_next_pdhg_primal_solution_major(const double *curre
     compute_lp_next_pdhg_primal_solution_major_kernel<<<(count + THREADS_PER_BLOCK - 1) / THREADS_PER_BLOCK, THREADS_PER_BLOCK>>>(current_primal,
                                                                                     pdhg_primal,
                                                                                     reflected_primal,
+                                                                                    coordinate_type,
                                                                                     dual_product,
                                                                                     objective,
                                                                                     var_lb,
@@ -298,6 +302,7 @@ void pdhcg_device_compute_lp_next_pdhg_primal_solution_major(const double *curre
 __global__ void compute_diagonal_q_next_pdhg_primal_solution_major_kernel(const double *current_primal,
                                                                           double *pdhg_primal,
                                                                           double *reflected_primal,
+                                                                          const unsigned char *coordinate_type,
                                                                           double *objective_product,
                                                                           const double *dual_product,
                                                                           const double *objective,
@@ -313,7 +318,8 @@ __global__ void compute_diagonal_q_next_pdhg_primal_solution_major_kernel(const 
         double temp = (current_primal_i - step_size * (objective[i] - dual_product[i])) /
             (1.0 + step_size * objective_product[i]);
         double temp_proj = fmax(var_lb[i], fmin(temp, var_ub[i]));
-        reflected_primal[i] = 2.0 * temp_proj - current_primal_i;
+        if (!coordinate_type || coordinate_type[i] == 0)
+            reflected_primal[i] = 2.0 * temp_proj - current_primal_i;
         pdhg_primal[i] = temp_proj;
     }
 }
@@ -321,6 +327,7 @@ __global__ void compute_diagonal_q_next_pdhg_primal_solution_major_kernel(const 
 void pdhcg_device_compute_diagonal_q_next_pdhg_primal_solution_major(const double *current_primal,
                                                                      double *pdhg_primal,
                                                                      double *reflected_primal,
+                                                                     const unsigned char *coordinate_type,
                                                                      double *objective_product,
                                                                      const double *dual_product,
                                                                      const double *objective,
@@ -335,6 +342,7 @@ void pdhcg_device_compute_diagonal_q_next_pdhg_primal_solution_major(const doubl
     compute_diagonal_q_next_pdhg_primal_solution_major_kernel<<<(count + THREADS_PER_BLOCK - 1) / THREADS_PER_BLOCK, THREADS_PER_BLOCK>>>(current_primal,
                                                                                             pdhg_primal,
                                                                                             reflected_primal,
+                                                                                            coordinate_type,
                                                                                             objective_product,
                                                                                             dual_product,
                                                                                             objective,
@@ -737,6 +745,7 @@ void pdhcg_device_primal_gradient_descent(const double *dual_product,
 __global__ void primal_gradient_descent_kernel_major(const double *dual_product,
                                                      const double *current_primal_solution,
                                                      double *reflected_primal,
+                                                     const unsigned char *coordinate_type,
                                                      double *pdhg_primal_solution,
                                                      const double *objective_vector,
                                                      const double *objective_product,
@@ -753,13 +762,15 @@ __global__ void primal_gradient_descent_kernel_major(const double *dual_product,
         double next_primal_sol = current_primal_sol - stepsize * current_grad;
         next_primal_sol = fmax(var_lb[i], fmin(next_primal_sol, var_ub[i]));
         pdhg_primal_solution[i] = next_primal_sol;
-        reflected_primal[i] = 2.0 * next_primal_sol - current_primal_sol;
+        if (!coordinate_type || coordinate_type[i] == 0)
+            reflected_primal[i] = 2.0 * next_primal_sol - current_primal_sol;
     }
 }
 
 void pdhcg_device_primal_gradient_descent_kernel_major(const double *dual_product,
                                                        const double *current_primal_solution,
                                                        double *reflected_primal,
+                                                       const unsigned char *coordinate_type,
                                                        double *pdhg_primal_solution,
                                                        const double *objective_vector,
                                                        const double *objective_product,
@@ -774,6 +785,7 @@ void pdhcg_device_primal_gradient_descent_kernel_major(const double *dual_produc
     primal_gradient_descent_kernel_major<<<(count + THREADS_PER_BLOCK - 1) / THREADS_PER_BLOCK, THREADS_PER_BLOCK>>>(dual_product,
                                                                        current_primal_solution,
                                                                        reflected_primal,
+                                                                       coordinate_type,
                                                                        pdhg_primal_solution,
                                                                        objective_vector,
                                                                        objective_product,
@@ -1117,10 +1129,10 @@ void pdhcg_device_primal_bb_update_direction(double *pdhg_primal_solution,
         pdhg_primal_solution, gradient, direction, var_lb, var_ub, d_alpha, n_vars);
 }
 
-__global__ void primal_bb_final_kernel(const double *current_primal_solution,
-                                       const double *pdhg_primal_solution,
-                                       double *reflected_primal_solution,
-                                       const int n_vars)
+__global__ void compute_primal_reflection_kernel(const double *current_primal_solution,
+                                                 const double *pdhg_primal_solution,
+                                                 double *reflected_primal_solution,
+                                                 const int n_vars)
 {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n_vars)
@@ -1131,15 +1143,15 @@ __global__ void primal_bb_final_kernel(const double *current_primal_solution,
     }
 }
 
-void pdhcg_device_primal_bb_final(const double *current_primal_solution,
-                                  const double *pdhg_primal_solution,
-                                  double *reflected_primal_solution,
-                                  const int n_vars)
+void pdhcg_device_compute_primal_reflection(const double *current_primal_solution,
+                                            const double *pdhg_primal_solution,
+                                            double *reflected_primal_solution,
+                                            const int n_vars)
 {
     int count = n_vars;
     if (count <= 0)
         return;
-    primal_bb_final_kernel<<<(count + THREADS_PER_BLOCK - 1) / THREADS_PER_BLOCK, THREADS_PER_BLOCK>>>(
+    compute_primal_reflection_kernel<<<(count + THREADS_PER_BLOCK - 1) / THREADS_PER_BLOCK, THREADS_PER_BLOCK>>>(
         current_primal_solution, pdhg_primal_solution, reflected_primal_solution, n_vars);
 }
 

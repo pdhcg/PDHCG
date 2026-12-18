@@ -142,7 +142,7 @@ static void check_direct_psd_calls(void)
     CHECK(openblas_get_num_threads() == 4);
     check_caller_icv();
 
-    project_psd_cones(runtime, vector);
+    project_psd_cones(runtime, vector, NULL, NULL, NULL);
     CHECK(eigensolves == 1);
     CHECK(openblas_get_num_threads() == 4);
     check_caller_icv();
@@ -160,7 +160,7 @@ static void *project_in_solver_scope(void *argument)
     psd_projection_runtime_t *runtime = create_psd_projection_runtime(start, order, 4, 0);
     CHECK(runtime != NULL);
     CHECK(omp_get_max_threads() == expected_threads);
-    project_psd_cones(runtime, vector);
+    project_psd_cones(runtime, vector, NULL, NULL, NULL);
     CHECK(omp_get_max_threads() == expected_threads);
     CHECK(openblas_get_num_threads() == 1);
     check_projection(vector, 4);

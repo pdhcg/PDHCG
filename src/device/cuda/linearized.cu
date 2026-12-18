@@ -15,6 +15,7 @@ limitations under the License.
 */
 
 #include "checks.h"
+#include "cone_dispatch.h"
 #include "device_linearized.h"
 #include "pdhcg_kernels.h"
 #include "utils.h"
@@ -30,6 +31,7 @@ static __global__ void concatenate_primal_matrix_kernel(device_sparse_matrix_csr
                                                         device_sparse_matrix_csr_t result)
 {
     int n = AT.num_rows;
+    int dual_offset = result.num_cols - AT.num_cols;
     int r_start = result.num_rows - R.num_rows;
     int offset = Q.num_nonzeros + AT.num_nonzeros;
     int64_t thread = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -67,62 +69,113 @@ static __global__ void concatenate_primal_matrix_kernel(device_sparse_matrix_csr
     for (int64_t entry = (int64_t)a_start + lane; entry < a_end; entry += warpSize)
     {
         int64_t out = q_end + entry;
-        result.col_ind[out] = n + AT.col_ind[entry];
+        result.col_ind[out] = dual_offset + AT.col_ind[entry];
         result.val[out] = -AT.val[entry];
     }
 }
 
-static __global__ void linearized_primal_kernel(int n,
-                                                double *x,
-                                                const double *initial_x,
-                                                const double *gradient,
-                                                const double *objective,
-                                                const double *variable_lower,
-                                                const double *variable_upper,
-                                                double *reflected_x,
-                                                double *pdhg_x,
-                                                const double *primal_step_size,
-                                                const int *base_count,
-                                                int iteration,
-                                                double reflection)
+static __device__ __forceinline__ double linearized_primal_point(double current,
+                                                                 double gradient,
+                                                                 const double *q_diag,
+                                                                 int row,
+                                                                 double step,
+                                                                 bool direct)
+{
+    if (!q_diag)
+        return current - step * gradient;
+    if (direct)
+        return (current - step * gradient) / (1.0 + step * q_diag[row]);
+    return current - step * (gradient + q_diag[row] * current);
+}
+
+static __device__ __forceinline__ double linearized_halpern_update(double current,
+                                                                   double reflected,
+                                                                   double initial,
+                                                                   const int *base_count,
+                                                                   int iteration,
+                                                                   double reflection)
+{
+    double current_k = (double)*base_count + iteration;
+    double weight = current_k / (current_k + 1.0);
+    return weight * (reflection * reflected + (1.0 - reflection) * current) +
+        (1.0 - weight) * initial;
+}
+
+static __global__ void linearized_primal_box_kernel(int n,
+                                                    double *x,
+                                                    const double *initial_x,
+                                                    const double *gradient,
+                                                    const double *objective,
+                                                    const double *q_diag,
+                                                    const double *variable_lower,
+                                                    const double *variable_upper,
+                                                    double *reflected_x,
+                                                    double *pdhg_x,
+                                                    double *dual_slack,
+                                                    const double *primal_step_size,
+                                                    const int *base_count,
+                                                    int iteration,
+                                                    double reflection,
+                                                    bool direct)
 {
     int64_t row = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (row >= n)
         return;
 
     double current = x[row];
-    double next = current - *primal_step_size * (gradient[row] + objective[row]);
-    next = fmax(variable_lower[row], fmin(next, variable_upper[row]));
-    double reflected = 2.0 * next - current;
-    reflected_x[row] = reflected;
+    double step = *primal_step_size;
+    double point = linearized_primal_point(current, gradient[row] + objective[row], q_diag, row, step, direct);
+    double next = fmax(variable_lower[row], fmin(point, variable_upper[row]));
+    if (dual_slack)
+        dual_slack[row] = (next - point) / step;
     if (pdhg_x)
         pdhg_x[row] = next;
-    double current_k = (double)*base_count + iteration;
-    double weight = current_k / (current_k + 1.0);
-    x[row] = weight * (reflection * reflected + (1.0 - reflection) * current) +
-        (1.0 - weight) * initial_x[row];
+    double reflected = 2.0 * next - current;
+    reflected_x[row] = reflected;
+    x[row] = linearized_halpern_update(current, reflected, initial_x[row], base_count, iteration, reflection);
 }
 
-static __global__ void linearized_dual_kernel(int m,
-                                              const double *primal_product,
-                                              double *y,
-                                              double *reflected_y,
-                                              double *pdhg_y,
-                                              const double *initial_y,
-                                              const double *constraint_lower,
-                                              const double *constraint_upper,
-                                              const double *constraint_offset,
-                                              const double *dual_step_size,
-                                              const int *base_count,
-                                              int iteration,
-                                              double reflection)
+static __global__ void linearized_primal_cone_prepare_kernel(int n,
+                                                             const double *x,
+                                                             const double *gradient,
+                                                             const double *objective,
+                                                             const double *q_diag,
+                                                             const double *variable_lower,
+                                                             const double *variable_upper,
+                                                             double *pdhg_x,
+                                                             double *dual_slack,
+                                                             const double *primal_step_size,
+                                                             bool direct)
+{
+    int64_t row = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (row >= n)
+        return;
+
+    double step = *primal_step_size;
+    double point = linearized_primal_point(x[row], gradient[row] + objective[row], q_diag, row, step, direct);
+    double next = fmax(variable_lower[row], fmin(point, variable_upper[row]));
+    if (dual_slack)
+        dual_slack[row] = (next - point) / step;
+    pdhg_x[row] = next;
+}
+
+static __global__ void linearized_dual_box_kernel(int m,
+                                                  const double *primal_product,
+                                                  double *y,
+                                                  double *reflected_y,
+                                                  double *pdhg_y,
+                                                  const double *initial_y,
+                                                  const double *constraint_lower,
+                                                  const double *constraint_upper,
+                                                  const double *constraint_offset,
+                                                  const double *dual_step_size,
+                                                  const int *base_count,
+                                                  int iteration,
+                                                  double reflection)
 {
     int64_t row = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (row >= m)
         return;
-    double current_k = (double)*base_count + iteration;
-    double weight = current_k / (current_k + 1.0);
-
     double dual_step = *dual_step_size;
     double current = y[row];
     double value = primal_product[row] + constraint_offset[row];
@@ -133,8 +186,68 @@ static __global__ void linearized_dual_kernel(int m,
     reflected_y[row] = reflected;
     if (pdhg_y)
         pdhg_y[row] = next;
-    y[row] = weight * (reflection * reflected + (1.0 - reflection) * current) +
-        (1.0 - weight) * initial_y[row];
+    y[row] = linearized_halpern_update(current, reflected, initial_y[row], base_count, iteration, reflection);
+}
+
+static __global__ void linearized_dual_cone_prepare_kernel(int m,
+                                                           const double *primal_product,
+                                                           const double *y,
+                                                           double *projection_point,
+                                                           const double *constraint_lower,
+                                                           const double *constraint_upper,
+                                                           const double *constraint_offset,
+                                                           const double *dual_step_size)
+{
+    int64_t row = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (row >= m)
+        return;
+
+    double value = primal_product[row] + constraint_offset[row];
+    projection_point[row] = fmax(constraint_lower[row],
+                                 fmin(value - y[row] / *dual_step_size, constraint_upper[row]));
+}
+
+/* Projection must finish before reflection and Halpern overwrite the old iterate. */
+static __global__ void linearized_primal_cone_update_kernel(int n,
+                                                            double *x,
+                                                            const double *initial_x,
+                                                            const double *pdhg_x,
+                                                            double *reflected_x,
+                                                            const int *base_count,
+                                                            int iteration,
+                                                            double reflection)
+{
+    int64_t row = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (row >= n)
+        return;
+    double current = x[row];
+    double reflected = 2.0 * pdhg_x[row] - current;
+    reflected_x[row] = reflected;
+    x[row] = linearized_halpern_update(current, reflected, initial_x[row], base_count, iteration, reflection);
+}
+
+static __global__ void linearized_dual_cone_update_kernel(int m,
+                                                          const double *primal_product,
+                                                          const double *constraint_offset,
+                                                          double *y,
+                                                          const double *initial_y,
+                                                          double *pdhg_y,
+                                                          double *reflected_y,
+                                                          const double *dual_step_size,
+                                                          const int *base_count,
+                                                          int iteration,
+                                                          double reflection)
+{
+    int64_t row = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (row >= m)
+        return;
+    double current = y[row];
+    double value = primal_product[row] + constraint_offset[row];
+    double next = current - *dual_step_size * value + *dual_step_size * pdhg_y[row];
+    pdhg_y[row] = next;
+    double reflected = 2.0 * next - current;
+    reflected_y[row] = reflected;
+    y[row] = linearized_halpern_update(current, reflected, initial_y[row], base_count, iteration, reflection);
 }
 
 static void pdhcg_linearized_iterations(pdhg_solver_state_t *state,
@@ -148,13 +261,20 @@ static void pdhcg_linearized_iterations(pdhg_solver_state_t *state,
     int m = state->num_constraints;
     int primal_blocks = n / THREADS_PER_BLOCK + (n % THREADS_PER_BLOCK != 0);
     int dual_blocks = m / THREADS_PER_BLOCK + (m % THREADS_PER_BLOCK != 0);
+    bool primal_cones = state->has_variable_cones;
+    bool dual_cones = state->affine_cones.num_blocks > 0;
+    bool direct = state->inner_solver->mode == INNER_SOLVER_DIRECT;
+    pdhcg_spmv_ctx_t *primal_spmv = context->spmv_ctx ? context->spmv_ctx : state->spmv_ctx_At;
+    const double *primal_input = context->spmv_ctx ? state->current_primal_solution : state->current_dual_solution;
+    const double primal_scale = context->spmv_ctx ? 1.0 : -1.0;
 
     for (int iteration = 1; iteration <= iterations; ++iteration)
     {
-        double *pdhg_x = iteration == iterations ? state->pdhg_primal_solution : NULL;
-        double *pdhg_y = iteration == iterations ? state->pdhg_dual_solution : NULL;
-        pdhcg_spmv_execute(state->sparse_handle, context->spmv_ctx, &HOST_ONE, &HOST_ZERO,
-                            state->current_primal_solution, state->dual_product);
+        double *pdhg_x = primal_cones || iteration == iterations ? state->pdhg_primal_solution : NULL;
+        double *pdhg_y = dual_cones || iteration == iterations ? state->pdhg_dual_solution : NULL;
+        double *dual_slack = term->quad_obj_type == PDHCG_NON_Q && pdhg_x ? state->dual_slack : NULL;
+        pdhcg_spmv_execute(state->sparse_handle, primal_spmv, &primal_scale, &HOST_ZERO,
+                            primal_input, state->dual_product);
         if (term->objective_lowrank_matrix && term->num_rank_lowrank_obj > 0)
         {
             int rank = term->num_rank_lowrank_obj;
@@ -175,34 +295,57 @@ static void pdhcg_linearized_iterations(pdhg_solver_state_t *state,
             pdhcg_spmv_execute(state->sparse_handle, term->spmv_ctx_Rt, &HOST_ONE, &HOST_ONE,
                                 product, state->dual_product);
         }
-        linearized_primal_kernel<<<primal_blocks, THREADS_PER_BLOCK, 0, stream>>>(
-            n,
-            state->current_primal_solution,
-            state->initial_primal_solution,
-            state->dual_product,
-            state->objective_vector,
-            state->variable_lower_bound,
-            state->variable_upper_bound,
-            state->reflected_primal_solution,
-            pdhg_x,
-            state->d_primal_step_size, state->d_inner_count,
-            iteration, params->reflection_coefficient);
+        if (primal_cones)
+        {
+            linearized_primal_cone_prepare_kernel<<<primal_blocks, THREADS_PER_BLOCK, 0, stream>>>(
+                n, state->current_primal_solution, state->dual_product, state->objective_vector,
+                term->diagonal_objective_matrix, state->variable_lower_bound, state->variable_upper_bound,
+                pdhg_x, dual_slack, state->d_primal_step_size, direct);
+            if (direct && term->diagonal_objective_matrix)
+                project_cone_runtime_diag_q(state, &state->cones, NULL, stream);
+            else
+                project_cone_runtime(state, &state->cones, pdhg_x, NULL, state->cones.projection_workspace, stream);
+            linearized_primal_cone_update_kernel<<<primal_blocks, THREADS_PER_BLOCK, 0, stream>>>(
+                n, state->current_primal_solution, state->initial_primal_solution, pdhg_x,
+                state->reflected_primal_solution, state->d_inner_count, iteration, params->reflection_coefficient);
+        }
+        else
+        {
+            linearized_primal_box_kernel<<<primal_blocks, THREADS_PER_BLOCK, 0, stream>>>(
+                n, state->current_primal_solution, state->initial_primal_solution,
+                state->dual_product, state->objective_vector, term->diagonal_objective_matrix,
+                state->variable_lower_bound, state->variable_upper_bound, state->reflected_primal_solution,
+                pdhg_x, dual_slack, state->d_primal_step_size, state->d_inner_count,
+                iteration, params->reflection_coefficient, direct);
+        }
 
         pdhcg_spmv_execute(state->sparse_handle, state->spmv_ctx_A, &HOST_ONE, &HOST_ZERO,
                             state->reflected_primal_solution, state->primal_product);
         if (m > 0)
-            linearized_dual_kernel<<<dual_blocks, THREADS_PER_BLOCK, 0, stream>>>(
-                m,
-                state->primal_product,
-                state->current_dual_solution,
-                state->reflected_dual_solution,
-                pdhg_y,
-                state->initial_dual_solution,
-                state->constraint_lower_bound,
-                state->constraint_upper_bound,
-                state->affine_cone_offset,
-                state->d_dual_step_size, state->d_inner_count,
-                iteration, params->reflection_coefficient);
+        {
+            if (dual_cones)
+            {
+                linearized_dual_cone_prepare_kernel<<<dual_blocks, THREADS_PER_BLOCK, 0, stream>>>(
+                    m, state->primal_product, state->current_dual_solution, pdhg_y,
+                    state->constraint_lower_bound, state->constraint_upper_bound,
+                    state->affine_cone_offset, state->d_dual_step_size);
+                project_cone_runtime(
+                    state, &state->affine_cones, pdhg_y, NULL, state->affine_cones.projection_workspace, stream);
+                linearized_dual_cone_update_kernel<<<dual_blocks, THREADS_PER_BLOCK, 0, stream>>>(
+                    m, state->primal_product, state->affine_cone_offset,
+                    state->current_dual_solution, state->initial_dual_solution, pdhg_y,
+                    state->reflected_dual_solution, state->d_dual_step_size, state->d_inner_count,
+                    iteration, params->reflection_coefficient);
+            }
+            else
+            {
+                linearized_dual_box_kernel<<<dual_blocks, THREADS_PER_BLOCK, 0, stream>>>(
+                    m, state->primal_product, state->current_dual_solution, state->reflected_dual_solution,
+                    pdhg_y, state->initial_dual_solution, state->constraint_lower_bound,
+                    state->constraint_upper_bound, state->affine_cone_offset,
+                    state->d_dual_step_size, state->d_inner_count, iteration, params->reflection_coefficient);
+            }
+        }
     }
 }
 
@@ -225,10 +368,8 @@ static void capture_iterations(pdhg_solver_state_t *state,
 extern "C" linearized_context_t *pdhcg_device_linearized_create(const pdhg_solver_state_t *state)
 {
     const quadratic_objective_term_t *term = state->quadratic_objective_term;
-    if (state->grid_context || state->has_variable_cones || state->affine_cones.num_blocks ||
-        state->affine_cones.split || state->num_variables <= 0 ||
-        (!quadratic_type_has_sparse_component(term->quad_obj_type) &&
-         !quadratic_type_has_lowrank_component(term->quad_obj_type)) ||
+    if (state->grid_context || state->cones.split || state->affine_cones.split || state->num_variables <= 0 ||
+        state->inner_solver->mode == INNER_SOLVER_INNER_LOOP ||
         !isfinite(term->nonconvexity) || term->nonconvexity < 0)
         return NULL;
 
@@ -238,37 +379,42 @@ extern "C" linearized_context_t *pdhcg_device_linearized_create(const pdhg_solve
     int rank = R ? R->num_rows : 0;
     int64_t rows = rank > 0
         ? (int64_t)(term->Rx_product - state->dual_product) + rank : state->num_variables;
+    int64_t columns = (int64_t)(state->current_dual_solution - state->current_primal_solution) +
+        state->num_constraints;
     int64_t nonzeros = (int64_t)(Q ? Q->num_nonzeros : 0) + AT->num_nonzeros + (R ? R->num_nonzeros : 0);
-    if ((int64_t)state->num_variables + state->num_constraints > INT_MAX ||
-        rows > INT_MAX || nonzeros > INT_MAX)
+    if ((Q || R) && (columns > INT_MAX || rows > INT_MAX || nonzeros > INT_MAX))
         return NULL;
 
     linearized_context_t *context =
         (linearized_context_t *)safe_calloc(1, sizeof(linearized_context_t));
-    device_sparse_matrix_csr_t *matrix = &context->primal_matrix;
-    matrix->num_rows = (int)rows;
-    matrix->num_cols = state->num_variables + state->num_constraints;
-    matrix->num_nonzeros = (int)nonzeros;
-    DEVICE_CHECK(pdhcg_device_allocate((void **)&matrix->row_ptr,
-                                       ((size_t)matrix->num_rows + 1) * sizeof(int)));
-    DEVICE_CHECK(pdhcg_device_allocate((void **)&matrix->col_ind, (size_t)matrix->num_nonzeros * sizeof(int)));
-    DEVICE_CHECK(pdhcg_device_allocate((void **)&matrix->val, (size_t)matrix->num_nonzeros * sizeof(double)));
-    /* [Q, -A^T; R, 0] uses an empty row when needed to align the Rx output. */
-    const device_sparse_matrix_csr_t empty = {};
-    concatenate_primal_matrix_kernel<<<matrix->num_rows / (THREADS_PER_BLOCK / 32) + 1, THREADS_PER_BLOCK>>>(
-        Q ? *Q : empty, *AT, R ? *R : empty, *matrix);
-    DEVICE_CHECK(pdhcg_device_vector_create(
-        &context->vec_primal_dual_solution, matrix->num_cols, state->current_primal_solution));
-    DEVICE_CHECK(pdhcg_device_vector_create(&context->vec_product, matrix->num_rows, state->dual_product));
-    context->spmv_ctx = pdhcg_spmv_ctx_create(state->sparse_handle,
-                                             matrix->num_rows,
-                                             matrix->num_cols,
-                                             matrix->num_nonzeros,
-                                             matrix->row_ptr,
-                                             matrix->col_ind,
-                                             matrix->val,
-                                             context->vec_primal_dual_solution,
-                                             context->vec_product);
+    /* LP and diagonal Q reuse A^T; only sparse Q/R need a combined matrix. */
+    if (Q || R)
+    {
+        device_sparse_matrix_csr_t *matrix = &context->primal_matrix;
+        matrix->num_rows = (int)rows;
+        matrix->num_cols = (int)columns;
+        matrix->num_nonzeros = (int)nonzeros;
+        DEVICE_CHECK(pdhcg_device_allocate((void **)&matrix->row_ptr,
+                                           ((size_t)matrix->num_rows + 1) * sizeof(int)));
+        DEVICE_CHECK(pdhcg_device_allocate((void **)&matrix->col_ind, (size_t)matrix->num_nonzeros * sizeof(int)));
+        DEVICE_CHECK(pdhcg_device_allocate((void **)&matrix->val, (size_t)matrix->num_nonzeros * sizeof(double)));
+        /* [Q, -A^T; R, 0] uses an empty column/row when needed to align y and Rx. */
+        const device_sparse_matrix_csr_t empty = {};
+        concatenate_primal_matrix_kernel<<<matrix->num_rows / (THREADS_PER_BLOCK / 32) + 1, THREADS_PER_BLOCK>>>(
+            Q ? *Q : empty, *AT, R ? *R : empty, *matrix);
+        DEVICE_CHECK(pdhcg_device_vector_create(
+            &context->vec_primal_dual_solution, matrix->num_cols, state->current_primal_solution));
+        DEVICE_CHECK(pdhcg_device_vector_create(&context->vec_product, matrix->num_rows, state->dual_product));
+        context->spmv_ctx = pdhcg_spmv_ctx_create(state->sparse_handle,
+                                                 matrix->num_rows,
+                                                 matrix->num_cols,
+                                                 matrix->num_nonzeros,
+                                                 matrix->row_ptr,
+                                                 matrix->col_ind,
+                                                 matrix->val,
+                                                 context->vec_primal_dual_solution,
+                                                 context->vec_product);
+    }
     cudaStream_t stream = NULL;
     cudaEvent_t ready = NULL;
     CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
@@ -312,7 +458,10 @@ extern "C" void pdhcg_device_linearized_execute(pdhg_solver_state_t *state,
                                cudaMemcpyHostToDevice,
                                stream));
 
-    if (iterations == params->termination_evaluation_frequency - 1)
+    /* Keep PSD projections through cuSOLVER outside CUDA Graphs. */
+    bool use_graph = !state->cones.psd && !state->affine_cones.psd &&
+        iterations == params->termination_evaluation_frequency - 1;
+    if (use_graph)
     {
         if (context->graph == NULL)
             capture_iterations(state, params, iterations);
@@ -337,12 +486,15 @@ extern "C" void pdhcg_device_linearized_destroy(linearized_context_t *context)
         return;
     if (context->graph != NULL)
         CUDA_CHECK(cudaGraphExecDestroy((cudaGraphExec_t)context->graph));
-    pdhcg_spmv_ctx_destroy(context->spmv_ctx);
-    DEVICE_CHECK(pdhcg_device_vector_destroy(context->vec_primal_dual_solution));
-    DEVICE_CHECK(pdhcg_device_vector_destroy(context->vec_product));
-    DEVICE_CHECK(pdhcg_device_free(context->primal_matrix.row_ptr));
-    DEVICE_CHECK(pdhcg_device_free(context->primal_matrix.col_ind));
-    DEVICE_CHECK(pdhcg_device_free(context->primal_matrix.val));
+    if (context->spmv_ctx)
+    {
+        pdhcg_spmv_ctx_destroy(context->spmv_ctx);
+        DEVICE_CHECK(pdhcg_device_vector_destroy(context->vec_primal_dual_solution));
+        DEVICE_CHECK(pdhcg_device_vector_destroy(context->vec_product));
+        DEVICE_CHECK(pdhcg_device_free(context->primal_matrix.row_ptr));
+        DEVICE_CHECK(pdhcg_device_free(context->primal_matrix.col_ind));
+        DEVICE_CHECK(pdhcg_device_free(context->primal_matrix.val));
+    }
     CUDA_CHECK(cudaEventDestroy((cudaEvent_t)context->ready));
     CUDA_CHECK(cudaStreamDestroy((cudaStream_t)context->stream));
     free(context);

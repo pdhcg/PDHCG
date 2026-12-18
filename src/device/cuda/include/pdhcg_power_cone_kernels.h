@@ -24,6 +24,8 @@ extern "C"
 {
 #endif
     __global__ void project_power_cone_kernel(double *__restrict__ primal_solution,
+                                              double *__restrict__ reflected_primal,
+                                              const double *__restrict__ current_primal,
                                               const double *__restrict__ variable_rescaling,
                                               double *__restrict__ warm_start,
                                               const int *__restrict__ start_idx,
@@ -59,7 +61,7 @@ extern "C"
                                                      const double *__restrict__ current_primal,
                                                      const double *__restrict__ variable_rescaling,
                                                      const double *__restrict__ Q_diag,
-                                                     double tau,
+                                                     const double *primal_step_size,
                                                      double *__restrict__ warm_start,
                                                      const int *__restrict__ start_idx,
                                                      const int *__restrict__ v_dim,

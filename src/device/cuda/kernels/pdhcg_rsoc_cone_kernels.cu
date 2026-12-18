@@ -44,38 +44,6 @@ __device__ static inline double cone_section_negative_rsoc_upper(double omega_s,
         1.0, endpoint_polar, transformed_fixed_norm2, transformed_polar_norm2, transformed_max_metric);
     return root_metric * transformed_upper;
 }
-__device__ static inline double rotated_soc_smooth_objective(const double *point,
-                                                             const double *rescaling,
-                                                             const double *q_diag,
-                                                             double tau,
-                                                             int start,
-                                                             int k,
-                                                             const char *is_fixed,
-                                                             double lambda,
-                                                             double s,
-                                                             double t)
-{
-    double objective = 0.0;
-    for (int slot = 0; slot < k; ++slot)
-    {
-        int index = start + slot;
-        if (is_fixed[index])
-            continue;
-        double omega = cone_section_weight(rescaling, q_diag, tau, index);
-        double input = cone_section_actual(point, rescaling, index);
-        double value = input * omega / (omega + lambda);
-        double delta = value - input;
-        objective += omega * delta * delta;
-    }
-    int s_index = start + k;
-    int t_index = s_index + 1;
-    double omega_s = cone_section_weight(rescaling, q_diag, tau, s_index);
-    double omega_t = cone_section_weight(rescaling, q_diag, tau, t_index);
-    double ds = s - cone_section_actual(point, rescaling, s_index);
-    double dt = t - cone_section_actual(point, rescaling, t_index);
-    return objective + omega_s * ds * ds + omega_t * dt * dt;
-}
-
 /* Weighted projection onto an arbitrary nonempty fixed section of
    { (v,s,t) : ||v||_2^2 <= 2 s t, s >= 0, t >= 0 }. */
 __device__ static inline void project_rotated_soc_section_serial(double *point,
@@ -149,10 +117,14 @@ __device__ static inline void project_rotated_soc_section_serial(double *point,
                 hi *= 2.0;
             }
         }
+        double lambda = warm_start && *warm_start > lo && *warm_start < hi
+            ? *warm_start : lo + 0.5 * (hi - lo);
         for (int iteration = 0; iteration < 80; ++iteration)
         {
-            double lambda = 0.5 * (lo + hi);
+            if (lambda == lo || lambda == hi)
+                break;
             double norm2 = 0.0;
+            double derivative = 0.0;
             for (int slot = 0; slot < k; ++slot)
             {
                 int index = start + slot;
@@ -161,15 +133,26 @@ __device__ static inline void project_rotated_soc_section_serial(double *point,
                 double omega = cone_section_weight(rescaling, q_diag, tau, index);
                 double value = cone_section_actual(point, rescaling, index) * omega / (omega + lambda);
                 norm2 += value * value;
+                derivative -= 2.0 * value * value / (omega + lambda);
             }
-            if (norm2 > radius2)
+            double f = norm2 - radius2;
+            if (isfinite(f) && fabs(f) <= 16.0 * DBL_EPSILON * fmax(norm2, radius2))
+                break;
+            if (f > 0.0)
                 lo = lambda;
             else
                 hi = lambda;
-            if ((hi - lo) <= 1e-13 * (1.0 + hi + lo))
+            double midpoint = lo + 0.5 * (hi - lo);
+            if (midpoint == lo || midpoint == hi || (hi - lo) <= 1e-13 * (1.0 + hi + lo))
+            {
+                lambda = midpoint;
                 break;
+            }
+            double next = lambda - f / derivative;
+            if (isfinite(f) && isfinite(derivative) && derivative != 0.0 && next == lambda)
+                break;
+            lambda = iteration < 16 && isfinite(next) && next > lo && next < hi ? next : midpoint;
         }
-        double lambda = 0.5 * (lo + hi);
         if (warm_start)
             *warm_start = lambda;
         for (int slot = 0; slot < k; ++slot)
@@ -232,10 +215,14 @@ __device__ static inline void project_rotated_soc_section_serial(double *point,
                 hi *= 2.0;
             }
         }
+        double lambda = warm_start && *warm_start > lo && *warm_start < hi
+            ? *warm_start : lo + 0.5 * (hi - lo);
         for (int iteration = 0; iteration < 80; ++iteration)
         {
-            double lambda = 0.5 * (lo + hi);
+            if (lambda == lo || lambda == hi)
+                break;
             double norm2 = fixed_norm2;
+            double derivative = -2.0 * fixed_endpoint * fixed_endpoint / omega_endpoint;
             for (int slot = 0; slot < k; ++slot)
             {
                 int index = start + slot;
@@ -244,18 +231,31 @@ __device__ static inline void project_rotated_soc_section_serial(double *point,
                 double omega = cone_section_weight(rescaling, q_diag, tau, index);
                 double value = cone_section_actual(point, rescaling, index) * omega / (omega + lambda);
                 norm2 += value * value;
+                derivative -= 2.0 * value * value / (omega + lambda);
             }
             double endpoint = free_endpoint_input + lambda * fixed_endpoint / omega_endpoint;
-            if (norm2 > 2.0 * fixed_endpoint * endpoint)
+            double target = 2.0 * fixed_endpoint * endpoint;
+            double f = norm2 - target;
+            if (isfinite(f) && fabs(f) <= 16.0 * DBL_EPSILON * fmax(norm2, fabs(target)))
+                break;
+            if (f > 0.0)
                 lo = lambda;
             else
                 hi = lambda;
-            if ((hi - lo) <= 1e-13 * (1.0 + hi + lo))
+            double midpoint = lo + 0.5 * (hi - lo);
+            if (midpoint == lo || midpoint == hi || (hi - lo) <= 1e-13 * (1.0 + hi + lo))
+            {
+                lambda = midpoint;
                 break;
+            }
+            double next = lambda - f / derivative;
+            if (isfinite(f) && isfinite(derivative) && derivative != 0.0 && next == lambda)
+                break;
+            lambda = iteration < 16 && isfinite(next) && next > lo && next < hi ? next : midpoint;
         }
-        double lambda = 0.5 * (lo + hi);
         if (warm_start)
             *warm_start = lambda;
+        double norm2 = fixed_norm2;
         for (int slot = 0; slot < k; ++slot)
         {
             int index = start + slot;
@@ -263,10 +263,11 @@ __device__ static inline void project_rotated_soc_section_serial(double *point,
             {
                 double omega = cone_section_weight(rescaling, q_diag, tau, index);
                 point[index] *= omega / (omega + lambda);
+                double value = cone_section_actual(point, rescaling, index);
+                norm2 += value * value;
             }
         }
-        point[free_endpoint_index] =
-            (free_endpoint_input + lambda * fixed_endpoint / omega_endpoint) * rescaling[free_endpoint_index];
+        point[free_endpoint_index] = (norm2 / (2.0 * fixed_endpoint)) * rescaling[free_endpoint_index];
         return;
     }
 
@@ -293,33 +294,9 @@ __device__ static inline void project_rotated_soc_section_serial(double *point,
 
     double root_metric = sqrt(omega_s) * sqrt(omega_t);
     double balance = sqrt(omega_s) * s_input + sqrt(omega_t) * t_input;
-    double balance_scale = 1.0 + fabs(sqrt(omega_s) * s_input) + fabs(sqrt(omega_t) * t_input);
+    double balance_scale = fabs(sqrt(omega_s) * s_input) + fabs(sqrt(omega_t) * t_input);
     double lambda = root_metric;
-    double projected_s = 0.0;
-    double projected_t = 0.0;
-    bool smooth_valid = true;
-
-    if (fabs(balance) <= 64.0 * DBL_EPSILON * balance_scale)
-    {
-        double norm2 = fixed_norm2;
-        for (int slot = 0; slot < k; ++slot)
-        {
-            int index = start + slot;
-            if (is_fixed[index])
-                continue;
-            double omega = cone_section_weight(rescaling, q_diag, tau, index);
-            double value = cone_section_actual(point, rescaling, index) * omega / (omega + lambda);
-            norm2 += value * value;
-        }
-        double product = 0.5 * root_metric * norm2;
-        double delta = sqrt(omega_s) * s_input;
-        double scaled_t = 0.5 * (-delta + sqrt(fmax(0.0, delta * delta + 4.0 * product)));
-        double scaled_s = scaled_t + delta;
-        projected_s = scaled_s / sqrt(omega_s);
-        projected_t = scaled_t / sqrt(omega_t);
-        smooth_valid = projected_s >= 0.0 && projected_t >= 0.0;
-    }
-    else
+    if (fabs(balance) > 64.0 * DBL_EPSILON * balance_scale)
     {
         bool lower_branch = balance > 0.0;
         double lo = lower_branch ? 0.0 : root_metric * (1.0 + 1e-14);
@@ -359,13 +336,17 @@ __device__ static inline void project_rotated_soc_section_serial(double *point,
             }
         }
 
+        double trial = warm_start && *warm_start > lo && *warm_start < hi
+            ? *warm_start : lo + 0.5 * (hi - lo);
         for (int iteration = 0; iteration < 90; ++iteration)
         {
-            double trial = 0.5 * (lo + hi);
+            if (trial == lo || trial == hi)
+                break;
             double determinant = omega_s * omega_t - trial * trial;
             double s = omega_t * (omega_s * s_input + trial * t_input) / determinant;
             double t = omega_s * (omega_t * t_input + trial * s_input) / determinant;
             double f = INFINITY;
+            double derivative = 0.0;
             if (s >= 0.0 && t >= 0.0)
             {
                 double norm2 = fixed_norm2;
@@ -377,44 +358,68 @@ __device__ static inline void project_rotated_soc_section_serial(double *point,
                     double omega = cone_section_weight(rescaling, q_diag, tau, index);
                     double value = cone_section_actual(point, rescaling, index) * omega / (omega + trial);
                     norm2 += value * value;
+                    derivative -= 2.0 * value * value / (omega + trial);
                 }
                 f = norm2 - 2.0 * s * t;
+                if (isfinite(f) && fabs(f) <= 16.0 * DBL_EPSILON * fmax(norm2, 2.0 * s * t))
+                    break;
+                double ds = (omega_t * t + trial * s) / determinant;
+                double dt = (trial * t + omega_s * s) / determinant;
+                derivative -= 2.0 * (ds * t + s * dt);
             }
             if ((lower_branch && f > 0.0) || (!lower_branch && f < 0.0))
                 lo = trial;
             else
                 hi = trial;
-            if ((hi - lo) <= 1e-13 * (1.0 + hi + lo))
+            double midpoint = lo + 0.5 * (hi - lo);
+            if (midpoint == lo || midpoint == hi || (hi - lo) <= 1e-13 * (1.0 + hi + lo))
+            {
+                trial = midpoint;
                 break;
+            }
+            double next = trial - f / derivative;
+            if (isfinite(f) && isfinite(derivative) && derivative != 0.0 && next == trial)
+                break;
+            trial = iteration < 16 && isfinite(next) && next > lo && next < hi ? next : midpoint;
         }
-        lambda = 0.5 * (lo + hi);
-        double determinant = omega_s * omega_t - lambda * lambda;
-        projected_s = omega_t * (omega_s * s_input + lambda * t_input) / determinant;
-        projected_t = omega_s * (omega_t * t_input + lambda * s_input) / determinant;
-        smooth_valid = isfinite(projected_s) && isfinite(projected_t) && projected_s >= 0.0 && projected_t >= 0.0;
+        lambda = trial;
     }
 
-    double best_objective = smooth_valid
-        ? rotated_soc_smooth_objective(
-              point, rescaling, q_diag, tau, start, k, is_fixed, lambda, projected_s, projected_t)
-        : INFINITY;
+    double norm2 = fixed_norm2;
+    double smooth_vector_objective = 0.0;
+    double axis_vector_objective = 0.0;
+    for (int slot = 0; slot < k; ++slot)
+    {
+        int index = start + slot;
+        if (is_fixed[index])
+            continue;
+        double omega = cone_section_weight(rescaling, q_diag, tau, index);
+        double input = cone_section_actual(point, rescaling, index);
+        double value = input * omega / (omega + lambda);
+        double delta = value - input;
+        norm2 += value * value;
+        smooth_vector_objective += omega * delta * delta;
+        if (fixed_norm2 == 0.0)
+            axis_vector_objective += omega * input * input;
+    }
+    /* Recover nonnegative endpoints from the active boundary and the stable
+       stationarity difference, avoiding division by root_metric-lambda. */
+    double difference = (sqrt(omega_s) * s_input - sqrt(omega_t) * t_input) / (1.0 + lambda / root_metric);
+    double product = 0.5 * root_metric * norm2;
+    double larger = 0.5 * fabs(difference) + 0.5 * hypot(difference, 2.0 * sqrt(product));
+    double smaller = larger > 0.0 ? product / larger : 0.0;
+    double projected_s = (difference >= 0.0 ? larger : smaller) / sqrt(omega_s);
+    double projected_t = (difference >= 0.0 ? smaller : larger) / sqrt(omega_t);
+    bool smooth_valid = isfinite(projected_s) && isfinite(projected_t);
+    double ds = projected_s - s_input;
+    double dt = projected_t - t_input;
+    double best_objective = smooth_valid ? smooth_vector_objective + omega_s * ds * ds + omega_t * dt * dt : INFINITY;
     int mode = smooth_valid ? 0 : 1;
     if (fixed_norm2 == 0.0)
     {
-        double vector_objective = 0.0;
-        for (int slot = 0; slot < k; ++slot)
-        {
-            int index = start + slot;
-            if (!is_fixed[index])
-            {
-                double omega = cone_section_weight(rescaling, q_diag, tau, index);
-                double value = cone_section_actual(point, rescaling, index);
-                vector_objective += omega * value * value;
-            }
-        }
         double s_axis = fmax(s_input, 0.0);
         double s_axis_objective =
-            vector_objective + omega_s * (s_axis - s_input) * (s_axis - s_input) + omega_t * t_input * t_input;
+            axis_vector_objective + omega_s * (s_axis - s_input) * (s_axis - s_input) + omega_t * t_input * t_input;
         if (s_axis_objective < best_objective)
         {
             best_objective = s_axis_objective;
@@ -424,7 +429,7 @@ __device__ static inline void project_rotated_soc_section_serial(double *point,
         }
         double t_axis = fmax(t_input, 0.0);
         double t_axis_objective =
-            vector_objective + omega_s * s_input * s_input + omega_t * (t_axis - t_input) * (t_axis - t_input);
+            axis_vector_objective + omega_s * s_input * s_input + omega_t * (t_axis - t_input) * (t_axis - t_input);
         if (t_axis_objective < best_objective)
         {
             projected_s = 0.0;
@@ -465,6 +470,8 @@ __device__ static inline void project_rotated_soc_section_serial(double *point,
 #include <math.h>
 
 __global__ void project_rotated_soc_kernel(double *__restrict__ primal_solution,
+                                           double *__restrict__ reflected_primal,
+                                           const double *__restrict__ current_primal,
                                            const double *__restrict__ variable_rescaling,
                                            double *__restrict__ warm_start,
                                            const int *__restrict__ start_idx,
@@ -484,6 +491,12 @@ __global__ void project_rotated_soc_kernel(double *__restrict__ primal_solution,
     {
         project_rotated_soc_section_serial(
             primal_solution, variable_rescaling, NULL, 0.0, warm_start + blk, start, k, is_fixed);
+        if (reflected_primal)
+            for (int slot = 0; slot < k + 2; ++slot)
+            {
+                int index = start + slot;
+                reflected_primal[index] = 2.0 * primal_solution[index] - current_primal[index];
+            }
         return;
     }
     double *v = primal_solution + start;
@@ -513,22 +526,48 @@ __global__ void project_rotated_soc_kernel(double *__restrict__ primal_solution,
             sumsq += v[m] * v[m];
         double r = sqrt(sumsq);
         if (r <= z)
+        {
+            if (reflected_primal)
+                for (int slot = 0; slot < k + 2; ++slot)
+                {
+                    int index = start + slot;
+                    reflected_primal[index] = 2.0 * primal_solution[index] - current_primal[index];
+                }
             return;
+        }
         if (r <= -z)
         {
             for (int m = 0; m < k; ++m)
+            {
                 v[m] = 0.0;
+                if (reflected_primal)
+                    reflected_primal[start + m] = 2.0 * v[m] - current_primal[start + m];
+            }
             *sptr = 0.0;
             *tptr = 0.0;
+            if (reflected_primal)
+            {
+                reflected_primal[start + k] = 2.0 * primal_solution[start + k] - current_primal[start + k];
+                reflected_primal[start + k + 1] = 2.0 * primal_solution[start + k + 1] - current_primal[start + k + 1];
+            }
             return;
         }
         double scale = (z + r) / (2.0 * r);
         for (int m = 0; m < k; ++m)
+        {
             v[m] *= scale;
+            if (reflected_primal)
+                reflected_primal[start + m] = 2.0 * v[m] - current_primal[start + m];
+        }
         double w_new = scale * w;
         double z_new = scale * r;
         *sptr = (z_new + w_new) * INV_SQRT2;
         *tptr = (z_new - w_new) * INV_SQRT2;
+        if (reflected_primal)
+        {
+            reflected_primal[start + k] = 2.0 * primal_solution[start + k] - current_primal[start + k];
+            reflected_primal[start + k + 1] = 2.0 * primal_solution[start + k + 1] - current_primal[start + k + 1];
+        }
         return;
     }
 
@@ -543,14 +582,59 @@ __global__ void project_rotated_soc_kernel(double *__restrict__ primal_solution,
     }
     double r_inv = sqrt(r_inv_sq);
     if (r_inv <= z)
+    {
+        if (reflected_primal)
+            for (int slot = 0; slot < k + 2; ++slot)
+            {
+                int index = start + slot;
+                reflected_primal[index] = 2.0 * primal_solution[index] - current_primal[index];
+            }
         return;
+    }
     double r_pos = sqrt(r_pos_sq);
     if (r_pos <= -z)
     {
         for (int m = 0; m < k; ++m)
+        {
             v[m] = 0.0;
+            if (reflected_primal)
+                reflected_primal[start + m] = 2.0 * v[m] - current_primal[start + m];
+        }
         *sptr = 0.0;
         *tptr = 0.0;
+        if (reflected_primal)
+        {
+            reflected_primal[start + k] = 2.0 * primal_solution[start + k] - current_primal[start + k];
+            reflected_primal[start + k + 1] = 2.0 * primal_solution[start + k + 1] - current_primal[start + k + 1];
+        }
+        return;
+    }
+
+    /* At zero transformed scalar, the multiplier is exactly 1/2. */
+    if (z == 0.0)
+    {
+        double norm2 = 0.25 * w * w;
+        for (int m = 0; m < k; ++m)
+        {
+            double d = variable_rescaling[start + m] / d_st;
+            double d2 = d * d;
+            double projected = v[m] * d2 / (d2 + 1.0);
+            double transformed = projected / d;
+            norm2 += transformed * transformed;
+            v[m] = projected;
+            if (reflected_primal)
+                reflected_primal[start + m] = 2.0 * v[m] - current_primal[start + m];
+        }
+        double projected_w = 0.5 * w;
+        double projected_z = sqrt(norm2);
+        *sptr = (projected_z + projected_w) * INV_SQRT2;
+        *tptr = (projected_z - projected_w) * INV_SQRT2;
+        if (reflected_primal)
+        {
+            reflected_primal[start + k] = 2.0 * primal_solution[start + k] - current_primal[start + k];
+            reflected_primal[start + k + 1] = 2.0 * primal_solution[start + k + 1] - current_primal[start + k + 1];
+        }
+        warm_start[blk] = 0.5;
         return;
     }
 
@@ -587,65 +671,33 @@ __global__ void project_rotated_soc_kernel(double *__restrict__ primal_solution,
     }
 
     double warm_lam = warm_start[blk];
-    if (warm_lam > lo && warm_lam < hi)
-    {
-        double sum_w = 0.0;
-        for (int m = 0; m < k; ++m)
-        {
-            double dh = variable_rescaling[start + m] / d_st;
-            double dh2 = dh * dh;
-            double tt = v[m] * dh / (dh2 + 2.0 * warm_lam);
-            sum_w += tt * tt;
-        }
-        double tw = w / (1.0 + 2.0 * warm_lam);
-        sum_w += tw * tw;
-        double zt = z / (1.0 - 2.0 * warm_lam);
-        double f = sum_w - zt * zt;
-        if (fabs(f) < 1e-12)
-        {
-            double w_new = w / (1.0 + 2.0 * warm_lam);
-            double z_new = z / (1.0 - 2.0 * warm_lam);
-            for (int m = 0; m < k; ++m)
-            {
-                double dh = variable_rescaling[start + m] / d_st;
-                double dh2 = dh * dh;
-                v[m] = v[m] * dh2 / (dh2 + 2.0 * warm_lam);
-            }
-            *sptr = (z_new + w_new) * INV_SQRT2;
-            *tptr = (z_new - w_new) * INV_SQRT2;
-            return;
-        }
-        if (z_pos)
-        {
-            if (f > 0.0)
-                lo = warm_lam;
-            else
-                hi = warm_lam;
-        }
-        else
-        {
-            if (f > 0.0)
-                hi = warm_lam;
-            else
-                lo = warm_lam;
-        }
-    }
 
-    for (int it = 0; it < 60; ++it)
+    double lam = warm_lam > lo && warm_lam < hi ? warm_lam : lo + 0.5 * (hi - lo);
+    for (int it = 0; it < 80; ++it)
     {
-        double lam = 0.5 * (lo + hi);
+        if (lam == lo || lam == hi)
+            break;
         double sum = 0.0;
+        double derivative = 0.0;
         for (int m = 0; m < k; ++m)
         {
             double dh = variable_rescaling[start + m] / d_st;
             double dh2 = dh * dh;
             double tt = v[m] * dh / (dh2 + 2.0 * lam);
             sum += tt * tt;
+            derivative -= 4.0 * tt * tt / (dh2 + 2.0 * lam);
         }
         double tw = w / (1.0 + 2.0 * lam);
         sum += tw * tw;
+        derivative -= 4.0 * tw * tw / (1.0 + 2.0 * lam);
         double zt = z / (1.0 - 2.0 * lam);
         double f = sum - zt * zt;
+        derivative -= 4.0 * zt * zt / (1.0 - 2.0 * lam);
+        if (isfinite(f) && fabs(f) <= 16.0 * DBL_EPSILON * fmax(sum, zt * zt))
+        {
+            lo = hi = lam;
+            break;
+        }
         if (z_pos)
         {
             if (f > 0.0)
@@ -662,8 +714,17 @@ __global__ void project_rotated_soc_kernel(double *__restrict__ primal_solution,
         }
         if ((hi - lo) / (1.0 + hi + lo) < 1e-13)
             break;
+        double midpoint = lo + 0.5 * (hi - lo);
+        double next = lam - f / derivative;
+        if (isfinite(f) && isfinite(derivative) && derivative != 0.0 && next == lam)
+        {
+            lo = hi = lam;
+            break;
+        }
+        /* Reserve the final 64 iterations for bisection if Newton stalls. */
+        lam = it < 16 && isfinite(next) && next > lo && next < hi ? next : midpoint;
     }
-    double lam = 0.5 * (lo + hi);
+    lam = lo + 0.5 * (hi - lo);
     warm_start[blk] = lam;
 
     double w_new = w / (1.0 + 2.0 * lam);
@@ -673,9 +734,16 @@ __global__ void project_rotated_soc_kernel(double *__restrict__ primal_solution,
         double dh = variable_rescaling[start + m] / d_st;
         double dh2 = dh * dh;
         v[m] = v[m] * dh2 / (dh2 + 2.0 * lam);
+        if (reflected_primal)
+            reflected_primal[start + m] = 2.0 * v[m] - current_primal[start + m];
     }
     *sptr = (z_new + w_new) * INV_SQRT2;
     *tptr = (z_new - w_new) * INV_SQRT2;
+    if (reflected_primal)
+    {
+        reflected_primal[start + k] = 2.0 * primal_solution[start + k] - current_primal[start + k];
+        reflected_primal[start + k + 1] = 2.0 * primal_solution[start + k + 1] - current_primal[start + k + 1];
+    }
 }
 
 __global__ void compute_cone_dual_residual_kernel(double *__restrict__ dual_residual,
@@ -808,6 +876,30 @@ __global__ void compute_cone_dual_residual_kernel(double *__restrict__ dual_resi
         return;
     }
 
+    /* At zero transformed scalar, the multiplier is exactly 1/2. */
+    if (r_z == 0.0)
+    {
+        double norm2 = 0.25 * r_w * r_w;
+        for (int m = 0; m < k; ++m)
+        {
+            double e = d_st / variable_rescaling[start + m];
+            double e2 = e * e;
+            double input = objective_vector[start + m] - dual_product[start + m];
+            double projected = input * e2 / (e2 + 1.0);
+            double transformed = projected / e;
+            norm2 += transformed * transformed;
+            dual_residual[start + m] = (input - projected) * variable_rescaling[start + m];
+        }
+        double projected_w = 0.5 * r_w;
+        double projected_z = sqrt(norm2);
+        double projected_s = (projected_z + projected_w) * INV_SQRT2;
+        double projected_t = (projected_z - projected_w) * INV_SQRT2;
+        dual_residual[start + k] = (r_s - projected_s) * variable_rescaling[start + k];
+        dual_residual[start + k + 1] = (r_t - projected_t) * variable_rescaling[start + k + 1];
+        warm_start[blk] = 0.5;
+        return;
+    }
+
     double lo, hi;
     bool z_pos = (r_z > 0.0);
     if (z_pos)
@@ -842,59 +934,14 @@ __global__ void compute_cone_dual_residual_kernel(double *__restrict__ dual_resi
     }
 
     double warm_lam = warm_start[blk];
-    if (warm_lam > lo && warm_lam < hi)
-    {
-        double sum_w = 0.0;
-        for (int m = 0; m < k; ++m)
-        {
-            double e_m = d_st / variable_rescaling[start + m];
-            double e_m2 = e_m * e_m;
-            double rc_m = objective_vector[start + m] - dual_product[start + m];
-            double tt = rc_m * e_m / (e_m2 + 2.0 * warm_lam);
-            sum_w += tt * tt;
-        }
-        double tw = r_w / (1.0 + 2.0 * warm_lam);
-        sum_w += tw * tw;
-        double zt = r_z / (1.0 - 2.0 * warm_lam);
-        double f = sum_w - zt * zt;
-        if (fabs(f) < 1e-12)
-        {
-            double p_w_w = r_w / (1.0 + 2.0 * warm_lam);
-            double p_z_w = r_z / (1.0 - 2.0 * warm_lam);
-            double p_s_w = (p_z_w + p_w_w) * INV_SQRT2;
-            double p_t_w = (p_z_w - p_w_w) * INV_SQRT2;
-            for (int m = 0; m < k; ++m)
-            {
-                double e_m = d_st / variable_rescaling[start + m];
-                double e_m2 = e_m * e_m;
-                double rc_m = objective_vector[start + m] - dual_product[start + m];
-                double p_m = rc_m * e_m2 / (e_m2 + 2.0 * warm_lam);
-                dual_residual[start + m] = (rc_m - p_m) * variable_rescaling[start + m];
-            }
-            dual_residual[start + k] = (r_s - p_s_w) * variable_rescaling[start + k];
-            dual_residual[start + k + 1] = (r_t - p_t_w) * variable_rescaling[start + k + 1];
-            return;
-        }
-        if (z_pos)
-        {
-            if (f > 0.0)
-                lo = warm_lam;
-            else
-                hi = warm_lam;
-        }
-        else
-        {
-            if (f > 0.0)
-                hi = warm_lam;
-            else
-                lo = warm_lam;
-        }
-    }
 
-    for (int it = 0; it < 60; ++it)
+    double lam = warm_lam > lo && warm_lam < hi ? warm_lam : lo + 0.5 * (hi - lo);
+    for (int it = 0; it < 80; ++it)
     {
-        double lam = 0.5 * (lo + hi);
+        if (lam == lo || lam == hi)
+            break;
         double sum = 0.0;
+        double derivative = 0.0;
         for (int m = 0; m < k; ++m)
         {
             double e_m = d_st / variable_rescaling[start + m];
@@ -902,11 +949,19 @@ __global__ void compute_cone_dual_residual_kernel(double *__restrict__ dual_resi
             double rc_m = objective_vector[start + m] - dual_product[start + m];
             double tt = rc_m * e_m / (e_m2 + 2.0 * lam);
             sum += tt * tt;
+            derivative -= 4.0 * tt * tt / (e_m2 + 2.0 * lam);
         }
         double tw = r_w / (1.0 + 2.0 * lam);
         sum += tw * tw;
+        derivative -= 4.0 * tw * tw / (1.0 + 2.0 * lam);
         double zt = r_z / (1.0 - 2.0 * lam);
         double f = sum - zt * zt;
+        derivative -= 4.0 * zt * zt / (1.0 - 2.0 * lam);
+        if (isfinite(f) && fabs(f) <= 16.0 * DBL_EPSILON * fmax(sum, zt * zt))
+        {
+            lo = hi = lam;
+            break;
+        }
         if (z_pos)
         {
             if (f > 0.0)
@@ -923,8 +978,17 @@ __global__ void compute_cone_dual_residual_kernel(double *__restrict__ dual_resi
         }
         if ((hi - lo) / (1.0 + hi + lo) < 1e-13)
             break;
+        double midpoint = lo + 0.5 * (hi - lo);
+        double next = lam - f / derivative;
+        if (isfinite(f) && isfinite(derivative) && derivative != 0.0 && next == lam)
+        {
+            lo = hi = lam;
+            break;
+        }
+        /* Reserve the final 64 iterations for bisection if Newton stalls. */
+        lam = it < 16 && isfinite(next) && next > lo && next < hi ? next : midpoint;
     }
-    double lam = 0.5 * (lo + hi);
+    lam = lo + 0.5 * (hi - lo);
     warm_start[blk] = lam;
 
     double p_w = r_w / (1.0 + 2.0 * lam);
@@ -970,6 +1034,8 @@ __global__ void project_rotated_soc_grid_reduce_kernel(double *__restrict__ prim
 }
 
 __global__ void project_rotated_soc_grid_finalize_kernel(double *__restrict__ primal_solution,
+                                                         double *__restrict__ reflected_primal,
+                                                         const double *__restrict__ current_primal,
                                                          double *__restrict__ workspace,
                                                          const int *__restrict__ start_idx,
                                                          const int *__restrict__ v_dim,
@@ -991,25 +1057,32 @@ __global__ void project_rotated_soc_grid_finalize_kernel(double *__restrict__ pr
     if (radius <= z)
     {
         workspace[cone] = 1.0;
-        return;
     }
-    if (radius <= -z)
+    else if (radius <= -z)
     {
         workspace[cone] = 0.0;
         primal_solution[start + k] = 0.0;
         primal_solution[start + k + 1] = 0.0;
-        return;
     }
-
-    double scale = (z + radius) / (2.0 * radius);
-    double w_new = scale * w;
-    double z_new = scale * radius;
-    workspace[cone] = scale;
-    primal_solution[start + k] = (z_new + w_new) * INV_SQRT2;
-    primal_solution[start + k + 1] = (z_new - w_new) * INV_SQRT2;
+    else
+    {
+        double scale = (z + radius) / (2.0 * radius);
+        double w_new = scale * w;
+        double z_new = scale * radius;
+        workspace[cone] = scale;
+        primal_solution[start + k] = (z_new + w_new) * INV_SQRT2;
+        primal_solution[start + k + 1] = (z_new - w_new) * INV_SQRT2;
+    }
+    if (reflected_primal)
+    {
+        reflected_primal[start + k] = 2.0 * primal_solution[start + k] - current_primal[start + k];
+        reflected_primal[start + k + 1] = 2.0 * primal_solution[start + k + 1] - current_primal[start + k + 1];
+    }
 }
 
 __global__ void project_rotated_soc_grid_apply_kernel(double *__restrict__ primal_solution,
+                                                      double *__restrict__ reflected_primal,
+                                                      const double *__restrict__ current_primal,
                                                       const double *__restrict__ workspace,
                                                       const int *__restrict__ start_idx,
                                                       const int *__restrict__ v_dim,
@@ -1022,14 +1095,18 @@ __global__ void project_rotated_soc_grid_apply_kernel(double *__restrict__ prima
         return;
 
     double scale = workspace[cone];
-    if (scale == 1.0)
+    if (scale == 1.0 && !reflected_primal)
         return;
 
     int start = start_idx[cone];
     int k = v_dim[cone];
     for (int m = part * blockDim.x + threadIdx.x; m < k; m += blocks_per_cone * blockDim.x)
     {
-        primal_solution[start + m] *= scale;
+        int index = start + m;
+        if (scale != 1.0)
+            primal_solution[index] *= scale;
+        if (reflected_primal)
+            reflected_primal[index] = 2.0 * primal_solution[index] - current_primal[index];
     }
 }
 
@@ -1138,6 +1215,8 @@ __global__ void compute_cone_dual_residual_grid_apply_kernel(double *__restrict_
 }
 
 __global__ void project_rotated_soc_warp_kernel(double *__restrict__ primal_solution,
+                                                double *__restrict__ reflected_primal,
+                                                const double *__restrict__ current_primal,
                                                 const double *__restrict__ variable_rescaling,
                                                 double *__restrict__ warm_start,
                                                 const int *__restrict__ start_idx,
@@ -1164,6 +1243,15 @@ __global__ void project_rotated_soc_warp_kernel(double *__restrict__ primal_solu
         if (lane == 0)
             project_rotated_soc_section_serial(
                 primal_solution, variable_rescaling, NULL, 0.0, warm_start + blk, start, k, is_fixed);
+        if (reflected_primal)
+        {
+            __syncwarp(MASK);
+            for (int slot = lane; slot < k + 2; slot += 32)
+            {
+                int index = start + slot;
+                reflected_primal[index] = 2.0 * primal_solution[index] - current_primal[index];
+            }
+        }
         return;
     }
 
@@ -1198,27 +1286,53 @@ __global__ void project_rotated_soc_warp_kernel(double *__restrict__ primal_solu
             my_sumsq += __shfl_xor_sync(MASK, my_sumsq, o);
         double r = sqrt(my_sumsq);
         if (r <= z)
+        {
+            if (reflected_primal)
+                for (int slot = lane; slot < k + 2; slot += 32)
+                {
+                    int index = start + slot;
+                    reflected_primal[index] = 2.0 * primal_solution[index] - current_primal[index];
+                }
             return;
+        }
         if (r <= -z)
         {
             for (int m = lane; m < k; m += 32)
+            {
                 primal_solution[start + m] = 0.0;
+                if (reflected_primal)
+                    reflected_primal[start + m] = 2.0 * primal_solution[start + m] - current_primal[start + m];
+            }
             if (lane == 0)
             {
                 primal_solution[start + k] = 0.0;
                 primal_solution[start + k + 1] = 0.0;
+                if (reflected_primal)
+                {
+                    reflected_primal[start + k] = 2.0 * primal_solution[start + k] - current_primal[start + k];
+                    reflected_primal[start + k + 1] = 2.0 * primal_solution[start + k + 1] - current_primal[start + k + 1];
+                }
             }
             return;
         }
         double scale = (z + r) / (2.0 * r);
         for (int m = lane; m < k; m += 32)
+        {
             primal_solution[start + m] *= scale;
+            if (reflected_primal)
+                reflected_primal[start + m] = 2.0 * primal_solution[start + m] - current_primal[start + m];
+        }
         double w_new = scale * w;
         double z_new = scale * r;
         if (lane == 0)
         {
             primal_solution[start + k] = (z_new + w_new) * INV_SQRT2;
             primal_solution[start + k + 1] = (z_new - w_new) * INV_SQRT2;
+            if (reflected_primal)
+            {
+                reflected_primal[start + k] = 2.0 * primal_solution[start + k] - current_primal[start + k];
+                reflected_primal[start + k + 1] = 2.0 * primal_solution[start + k + 1] - current_primal[start + k + 1];
+            }
         }
         return;
     }
@@ -1239,16 +1353,66 @@ __global__ void project_rotated_soc_warp_kernel(double *__restrict__ primal_solu
     }
     double r_inv = sqrt(my_inv);
     if (r_inv <= z)
+    {
+        if (reflected_primal)
+            for (int slot = lane; slot < k + 2; slot += 32)
+            {
+                int index = start + slot;
+                reflected_primal[index] = 2.0 * primal_solution[index] - current_primal[index];
+            }
         return;
+    }
     double r_pos = sqrt(my_pos);
     if (r_pos <= -z)
     {
         for (int m = lane; m < k; m += 32)
+        {
             primal_solution[start + m] = 0.0;
+            if (reflected_primal)
+                reflected_primal[start + m] = 2.0 * primal_solution[start + m] - current_primal[start + m];
+        }
         if (lane == 0)
         {
             primal_solution[start + k] = 0.0;
             primal_solution[start + k + 1] = 0.0;
+            if (reflected_primal)
+            {
+                reflected_primal[start + k] = 2.0 * primal_solution[start + k] - current_primal[start + k];
+                reflected_primal[start + k + 1] = 2.0 * primal_solution[start + k + 1] - current_primal[start + k + 1];
+            }
+        }
+        return;
+    }
+
+    /* At zero transformed scalar, the multiplier is exactly 1/2. */
+    if (z == 0.0)
+    {
+        double norm2 = (lane == 0) ? 0.25 * w * w : 0.0;
+        for (int m = lane; m < k; m += 32)
+        {
+            double d = variable_rescaling[start + m] / d_st;
+            double d2 = d * d;
+            double projected = primal_solution[start + m] * d2 / (d2 + 1.0);
+            double transformed = projected / d;
+            norm2 += transformed * transformed;
+            primal_solution[start + m] = projected;
+            if (reflected_primal)
+                reflected_primal[start + m] = 2.0 * primal_solution[start + m] - current_primal[start + m];
+        }
+        for (int offset = 16; offset > 0; offset >>= 1)
+            norm2 += __shfl_xor_sync(MASK, norm2, offset);
+        if (lane == 0)
+        {
+            double projected_w = 0.5 * w;
+            double projected_z = sqrt(norm2);
+            primal_solution[start + k] = (projected_z + projected_w) * INV_SQRT2;
+            primal_solution[start + k + 1] = (projected_z - projected_w) * INV_SQRT2;
+            if (reflected_primal)
+            {
+                reflected_primal[start + k] = 2.0 * primal_solution[start + k] - current_primal[start + k];
+                reflected_primal[start + k + 1] = 2.0 * primal_solution[start + k + 1] - current_primal[start + k + 1];
+            }
+            warm_start[blk] = 0.5;
         }
         return;
     }
@@ -1276,6 +1440,7 @@ __global__ void project_rotated_soc_warp_kernel(double *__restrict__ primal_solu
             }
             for (int o = 16; o > 0; o >>= 1)
                 my_sum += __shfl_xor_sync(MASK, my_sum, o);
+            my_sum = __shfl_sync(MASK, my_sum, 0);
             double zt_hi = z / (1.0 - 2.0 * hi);
             double f_hi = my_sum - zt_hi * zt_hi;
             if (f_hi > 0.0)
@@ -1286,68 +1451,37 @@ __global__ void project_rotated_soc_warp_kernel(double *__restrict__ primal_solu
     }
 
     double warm_lam = warm_start[blk];
-    if (warm_lam > lo && warm_lam < hi)
-    {
-        double my_sum = (lane == 0) ? (w / (1.0 + 2.0 * warm_lam)) * (w / (1.0 + 2.0 * warm_lam)) : 0.0;
-        for (int m = lane; m < k; m += 32)
-        {
-            double dh = variable_rescaling[start + m] / d_st;
-            double dh2 = dh * dh;
-            double tt = primal_solution[start + m] * dh / (dh2 + 2.0 * warm_lam);
-            my_sum += tt * tt;
-        }
-        for (int o = 16; o > 0; o >>= 1)
-            my_sum += __shfl_xor_sync(MASK, my_sum, o);
-        double zt = z / (1.0 - 2.0 * warm_lam);
-        double f = my_sum - zt * zt;
-        if (fabs(f) < 1e-12)
-        {
-            double w_new = w / (1.0 + 2.0 * warm_lam);
-            double z_new = z / (1.0 - 2.0 * warm_lam);
-            for (int m = lane; m < k; m += 32)
-            {
-                double dh = variable_rescaling[start + m] / d_st;
-                double dh2 = dh * dh;
-                primal_solution[start + m] = primal_solution[start + m] * dh2 / (dh2 + 2.0 * warm_lam);
-            }
-            if (lane == 0)
-            {
-                primal_solution[start + k] = (z_new + w_new) * INV_SQRT2;
-                primal_solution[start + k + 1] = (z_new - w_new) * INV_SQRT2;
-            }
-            return;
-        }
-        if (z_pos)
-        {
-            if (f > 0.0)
-                lo = warm_lam;
-            else
-                hi = warm_lam;
-        }
-        else
-        {
-            if (f > 0.0)
-                hi = warm_lam;
-            else
-                lo = warm_lam;
-        }
-    }
 
-    for (int it = 0; it < 60; ++it)
+    double lam = warm_lam > lo && warm_lam < hi ? warm_lam : lo + 0.5 * (hi - lo);
+    for (int it = 0; it < 80; ++it)
     {
-        double lam = 0.5 * (lo + hi);
+        if (lam == lo || lam == hi)
+            break;
         double my_sum = (lane == 0) ? (w / (1.0 + 2.0 * lam)) * (w / (1.0 + 2.0 * lam)) : 0.0;
+        double derivative = -4.0 * my_sum / (1.0 + 2.0 * lam);
         for (int m = lane; m < k; m += 32)
         {
             double dh = variable_rescaling[start + m] / d_st;
             double dh2 = dh * dh;
             double tt = primal_solution[start + m] * dh / (dh2 + 2.0 * lam);
             my_sum += tt * tt;
+            derivative -= 4.0 * tt * tt / (dh2 + 2.0 * lam);
         }
         for (int o = 16; o > 0; o >>= 1)
+        {
             my_sum += __shfl_xor_sync(MASK, my_sum, o);
+            derivative += __shfl_xor_sync(MASK, derivative, o);
+        }
+        my_sum = __shfl_sync(MASK, my_sum, 0);
+        derivative = __shfl_sync(MASK, derivative, 0);
         double zt = z / (1.0 - 2.0 * lam);
         double f = my_sum - zt * zt;
+        derivative -= 4.0 * zt * zt / (1.0 - 2.0 * lam);
+        if (isfinite(f) && fabs(f) <= 16.0 * DBL_EPSILON * fmax(my_sum, zt * zt))
+        {
+            lo = hi = lam;
+            break;
+        }
         if (z_pos)
         {
             if (f > 0.0)
@@ -1364,8 +1498,17 @@ __global__ void project_rotated_soc_warp_kernel(double *__restrict__ primal_solu
         }
         if ((hi - lo) / (1.0 + hi + lo) < 1e-13)
             break;
+        double midpoint = lo + 0.5 * (hi - lo);
+        double next = lam - f / derivative;
+        if (isfinite(f) && isfinite(derivative) && derivative != 0.0 && next == lam)
+        {
+            lo = hi = lam;
+            break;
+        }
+        /* Reserve the final 64 iterations for bisection if Newton stalls. */
+        lam = it < 16 && isfinite(next) && next > lo && next < hi ? next : midpoint;
     }
-    double lam = 0.5 * (lo + hi);
+    lam = lo + 0.5 * (hi - lo);
     if (lane == 0)
         warm_start[blk] = lam;
 
@@ -1376,11 +1519,18 @@ __global__ void project_rotated_soc_warp_kernel(double *__restrict__ primal_solu
         double dh = variable_rescaling[start + m] / d_st;
         double dh2 = dh * dh;
         primal_solution[start + m] = primal_solution[start + m] * dh2 / (dh2 + 2.0 * lam);
+        if (reflected_primal)
+            reflected_primal[start + m] = 2.0 * primal_solution[start + m] - current_primal[start + m];
     }
     if (lane == 0)
     {
         primal_solution[start + k] = (z_new + w_new) * INV_SQRT2;
         primal_solution[start + k + 1] = (z_new - w_new) * INV_SQRT2;
+        if (reflected_primal)
+        {
+            reflected_primal[start + k] = 2.0 * primal_solution[start + k] - current_primal[start + k];
+            reflected_primal[start + k + 1] = 2.0 * primal_solution[start + k + 1] - current_primal[start + k + 1];
+        }
     }
 }
 
@@ -1542,6 +1692,35 @@ __global__ void compute_cone_dual_residual_warp_kernel(double *__restrict__ dual
         return;
     }
 
+    /* At zero transformed scalar, the multiplier is exactly 1/2. */
+    if (r_z == 0.0)
+    {
+        double norm2 = (lane == 0) ? 0.25 * r_w * r_w : 0.0;
+        for (int m = lane; m < k; m += 32)
+        {
+            double e = d_st / variable_rescaling[start + m];
+            double e2 = e * e;
+            double input = objective_vector[start + m] - dual_product[start + m];
+            double projected = input * e2 / (e2 + 1.0);
+            double transformed = projected / e;
+            norm2 += transformed * transformed;
+            dual_residual[start + m] = (input - projected) * variable_rescaling[start + m];
+        }
+        for (int offset = 16; offset > 0; offset >>= 1)
+            norm2 += __shfl_xor_sync(MASK, norm2, offset);
+        if (lane == 0)
+        {
+            double projected_w = 0.5 * r_w;
+            double projected_z = sqrt(norm2);
+            double projected_s = (projected_z + projected_w) * INV_SQRT2;
+            double projected_t = (projected_z - projected_w) * INV_SQRT2;
+            dual_residual[start + k] = (r_s - projected_s) * variable_rescaling[start + k];
+            dual_residual[start + k + 1] = (r_t - projected_t) * variable_rescaling[start + k + 1];
+            warm_start[blk] = 0.5;
+        }
+        return;
+    }
+
     double lo, hi;
     bool z_pos = (r_z > 0.0);
     if (z_pos)
@@ -1566,6 +1745,7 @@ __global__ void compute_cone_dual_residual_warp_kernel(double *__restrict__ dual
             }
             for (int o = 16; o > 0; o >>= 1)
                 my_sum += __shfl_xor_sync(MASK, my_sum, o);
+            my_sum = __shfl_sync(MASK, my_sum, 0);
             double zt_hi = r_z / (1.0 - 2.0 * hi);
             double f_hi = my_sum - zt_hi * zt_hi;
             if (f_hi > 0.0)
@@ -1576,62 +1756,14 @@ __global__ void compute_cone_dual_residual_warp_kernel(double *__restrict__ dual
     }
 
     double warm_lam = warm_start[blk];
-    if (warm_lam > lo && warm_lam < hi)
-    {
-        double my_sum = (lane == 0) ? (r_w / (1.0 + 2.0 * warm_lam)) * (r_w / (1.0 + 2.0 * warm_lam)) : 0.0;
-        for (int m = lane; m < k; m += 32)
-        {
-            double e_m = d_st / variable_rescaling[start + m];
-            double e_m2 = e_m * e_m;
-            double rc_m = objective_vector[start + m] - dual_product[start + m];
-            double tt = rc_m * e_m / (e_m2 + 2.0 * warm_lam);
-            my_sum += tt * tt;
-        }
-        for (int o = 16; o > 0; o >>= 1)
-            my_sum += __shfl_xor_sync(MASK, my_sum, o);
-        double zt = r_z / (1.0 - 2.0 * warm_lam);
-        double f = my_sum - zt * zt;
-        if (fabs(f) < 1e-12)
-        {
-            double p_w_w = r_w / (1.0 + 2.0 * warm_lam);
-            double p_z_w = r_z / (1.0 - 2.0 * warm_lam);
-            double p_s_w = (p_z_w + p_w_w) * INV_SQRT2;
-            double p_t_w = (p_z_w - p_w_w) * INV_SQRT2;
-            for (int m = lane; m < k; m += 32)
-            {
-                double e_m = d_st / variable_rescaling[start + m];
-                double e_m2 = e_m * e_m;
-                double rc_m = objective_vector[start + m] - dual_product[start + m];
-                double p_m = rc_m * e_m2 / (e_m2 + 2.0 * warm_lam);
-                dual_residual[start + m] = (rc_m - p_m) * variable_rescaling[start + m];
-            }
-            if (lane == 0)
-            {
-                dual_residual[start + k] = (r_s - p_s_w) * variable_rescaling[start + k];
-                dual_residual[start + k + 1] = (r_t - p_t_w) * variable_rescaling[start + k + 1];
-            }
-            return;
-        }
-        if (z_pos)
-        {
-            if (f > 0.0)
-                lo = warm_lam;
-            else
-                hi = warm_lam;
-        }
-        else
-        {
-            if (f > 0.0)
-                hi = warm_lam;
-            else
-                lo = warm_lam;
-        }
-    }
 
-    for (int it = 0; it < 60; ++it)
+    double lam = warm_lam > lo && warm_lam < hi ? warm_lam : lo + 0.5 * (hi - lo);
+    for (int it = 0; it < 80; ++it)
     {
-        double lam = 0.5 * (lo + hi);
+        if (lam == lo || lam == hi)
+            break;
         double my_sum = (lane == 0) ? (r_w / (1.0 + 2.0 * lam)) * (r_w / (1.0 + 2.0 * lam)) : 0.0;
+        double derivative = -4.0 * my_sum / (1.0 + 2.0 * lam);
         for (int m = lane; m < k; m += 32)
         {
             double e_m = d_st / variable_rescaling[start + m];
@@ -1639,11 +1771,23 @@ __global__ void compute_cone_dual_residual_warp_kernel(double *__restrict__ dual
             double rc_m = objective_vector[start + m] - dual_product[start + m];
             double tt = rc_m * e_m / (e_m2 + 2.0 * lam);
             my_sum += tt * tt;
+            derivative -= 4.0 * tt * tt / (e_m2 + 2.0 * lam);
         }
         for (int o = 16; o > 0; o >>= 1)
+        {
             my_sum += __shfl_xor_sync(MASK, my_sum, o);
+            derivative += __shfl_xor_sync(MASK, derivative, o);
+        }
+        my_sum = __shfl_sync(MASK, my_sum, 0);
+        derivative = __shfl_sync(MASK, derivative, 0);
         double zt = r_z / (1.0 - 2.0 * lam);
         double f = my_sum - zt * zt;
+        derivative -= 4.0 * zt * zt / (1.0 - 2.0 * lam);
+        if (isfinite(f) && fabs(f) <= 16.0 * DBL_EPSILON * fmax(my_sum, zt * zt))
+        {
+            lo = hi = lam;
+            break;
+        }
         if (z_pos)
         {
             if (f > 0.0)
@@ -1660,8 +1804,17 @@ __global__ void compute_cone_dual_residual_warp_kernel(double *__restrict__ dual
         }
         if ((hi - lo) / (1.0 + hi + lo) < 1e-13)
             break;
+        double midpoint = lo + 0.5 * (hi - lo);
+        double next = lam - f / derivative;
+        if (isfinite(f) && isfinite(derivative) && derivative != 0.0 && next == lam)
+        {
+            lo = hi = lam;
+            break;
+        }
+        /* Reserve the final 64 iterations for bisection if Newton stalls. */
+        lam = it < 16 && isfinite(next) && next > lo && next < hi ? next : midpoint;
     }
-    double lam = 0.5 * (lo + hi);
+    lam = lo + 0.5 * (hi - lo);
     if (lane == 0)
         warm_start[blk] = lam;
 
@@ -1690,13 +1843,14 @@ __global__ void project_rotated_soc_diag_q_kernel(double *__restrict__ pdhg_prim
                                                   const double *__restrict__ current_primal,
                                                   const double *__restrict__ variable_rescaling,
                                                   const double *__restrict__ Q_diag,
-                                                  double tau,
+                                                  const double *primal_step_size,
                                                   double *__restrict__ warm_start,
                                                   const int *__restrict__ start_idx,
                                                   const int *__restrict__ v_dim,
                                                   const char *__restrict__ is_fixed,
                                                   int num_blocks)
 {
+    const double tau = *primal_step_size;
     int blk = blockIdx.x * blockDim.x + threadIdx.x;
     if (blk >= num_blocks)
         return;
@@ -1711,11 +1865,12 @@ __global__ void project_rotated_soc_diag_q_kernel(double *__restrict__ pdhg_prim
     {
         project_rotated_soc_section_serial(
             pdhg_primal, variable_rescaling, Q_diag, tau, warm_start + blk, start, k, is_fixed);
-        for (int slot = 0; slot < len; ++slot)
-        {
-            int index = start + slot;
-            reflected_primal[index] = 2.0 * pdhg_primal[index] - current_primal[index];
-        }
+        if (reflected_primal)
+            for (int slot = 0; slot < len; ++slot)
+            {
+                int index = start + slot;
+                reflected_primal[index] = 2.0 * pdhg_primal[index] - current_primal[index];
+            }
         return;
     }
 
@@ -1771,11 +1926,12 @@ __global__ void project_rotated_soc_diag_q_kernel(double *__restrict__ pdhg_prim
             double rnorm = sqrt(sumsq);
             if (rnorm <= z_val)
             {
-                for (int m = 0; m < len; ++m)
-                {
-                    int idx = start + m;
-                    reflected_primal[idx] = 2.0 * pdhg_primal[idx] - current_primal[idx];
-                }
+                if (reflected_primal)
+                    for (int m = 0; m < len; ++m)
+                    {
+                        int idx = start + m;
+                        reflected_primal[idx] = 2.0 * pdhg_primal[idx] - current_primal[idx];
+                    }
                 return;
             }
             if (rnorm <= -z_val)
@@ -1784,12 +1940,16 @@ __global__ void project_rotated_soc_diag_q_kernel(double *__restrict__ pdhg_prim
                 {
                     pdhg_primal[start + m] = 0.0;
                     int idx = start + m;
-                    reflected_primal[idx] = -current_primal[idx];
+                    if (reflected_primal)
+                        reflected_primal[idx] = -current_primal[idx];
                 }
                 pdhg_primal[start + k] = 0.0;
                 pdhg_primal[start + k + 1] = 0.0;
-                reflected_primal[start + k] = -current_primal[start + k];
-                reflected_primal[start + k + 1] = -current_primal[start + k + 1];
+                if (reflected_primal)
+                {
+                    reflected_primal[start + k] = -current_primal[start + k];
+                    reflected_primal[start + k + 1] = -current_primal[start + k + 1];
+                }
                 return;
             }
             double scale = (z_val + rnorm) / (2.0 * rnorm);
@@ -1800,14 +1960,18 @@ __global__ void project_rotated_soc_diag_q_kernel(double *__restrict__ pdhg_prim
                 double v_new = scale * pdhg_primal[start + m];
                 pdhg_primal[start + m] = v_new;
                 int idx = start + m;
-                reflected_primal[idx] = 2.0 * v_new - current_primal[idx];
+                if (reflected_primal)
+                    reflected_primal[idx] = 2.0 * v_new - current_primal[idx];
             }
             double s_new = (z_new + w_new) * INV_SQRT2;
             double t_new = (z_new - w_new) * INV_SQRT2;
             pdhg_primal[start + k] = s_new;
             pdhg_primal[start + k + 1] = t_new;
-            reflected_primal[start + k] = 2.0 * s_new - current_primal[start + k];
-            reflected_primal[start + k + 1] = 2.0 * t_new - current_primal[start + k + 1];
+            if (reflected_primal)
+            {
+                reflected_primal[start + k] = 2.0 * s_new - current_primal[start + k];
+                reflected_primal[start + k + 1] = 2.0 * t_new - current_primal[start + k + 1];
+            }
             return;
         }
     }
@@ -1824,12 +1988,13 @@ __global__ void project_rotated_soc_diag_q_kernel(double *__restrict__ pdhg_prim
         }
         if (r_s >= 0.0 && r_t >= 0.0 && lhs <= 2.0 * r_s * r_t)
         {
-            for (int m = 0; m < len; ++m)
-            {
-                int idx = start + m;
-                double pv = pdhg_primal[idx];
-                reflected_primal[idx] = 2.0 * pv - current_primal[idx];
-            }
+            if (reflected_primal)
+                for (int m = 0; m < len; ++m)
+                {
+                    int idx = start + m;
+                    double pv = pdhg_primal[idx];
+                    reflected_primal[idx] = 2.0 * pv - current_primal[idx];
+                }
             return;
         }
     }
@@ -1855,11 +2020,12 @@ __global__ void project_rotated_soc_diag_q_kernel(double *__restrict__ pdhg_prim
                 pdhg_primal[start + m] = 0.0;
             pdhg_primal[start + k] = 0.0;
             pdhg_primal[start + k + 1] = 0.0;
-            for (int m = 0; m < len; ++m)
-            {
-                int idx = start + m;
-                reflected_primal[idx] = -current_primal[idx];
-            }
+            if (reflected_primal)
+                for (int m = 0; m < len; ++m)
+                {
+                    int idx = start + m;
+                    reflected_primal[idx] = -current_primal[idx];
+                }
             return;
         }
     }
@@ -1868,6 +2034,36 @@ __global__ void project_rotated_soc_diag_q_kernel(double *__restrict__ pdhg_prim
     int bracket_kind; /* 0: f increasing on bracket; 1: f decreasing. */
     bool need_doubling = false;
     double sum_alpha = r_s + alpha * r_t;
+
+    /* At balanced endpoints, solve the singular zeta = 1 branch directly. */
+    if (sum_alpha == 0.0)
+    {
+        double norm2 = 0.0;
+        for (int m = 0; m < k; ++m)
+        {
+            double ds = d_st / variable_rescaling[start + m];
+            double weight = fmax(1.0 + tau * Q_diag[start + m], W_FLOOR);
+            double dh2 = ds * ds * sigma / weight;
+            double projected = pdhg_primal[start + m] / (1.0 + dh2);
+            pdhg_primal[start + m] = projected;
+            double transformed = ds * projected;
+            norm2 += transformed * transformed;
+        }
+        double sqrt_alpha = sqrt(alpha);
+        double delta = r_s / sqrt_alpha;
+        double larger = 0.5 * (fabs(delta) + hypot(delta, sqrt(2.0 * norm2)));
+        double smaller = larger > 0.0 ? (0.5 * norm2) / larger : 0.0;
+        pdhg_primal[start + k] = (delta >= 0.0 ? larger : smaller) * sqrt_alpha;
+        pdhg_primal[start + k + 1] = (delta >= 0.0 ? smaller : larger) / sqrt_alpha;
+        warm_start[blk] = 1.0;
+        if (reflected_primal)
+            for (int m = 0; m < len; ++m)
+            {
+                int index = start + m;
+                reflected_primal[index] = 2.0 * pdhg_primal[index] - current_primal[index];
+            }
+        return;
+    }
 
     if (r_s > 0.0 && r_t > 0.0)
     {
@@ -1941,37 +2137,42 @@ __global__ void project_rotated_soc_diag_q_kernel(double *__restrict__ pdhg_prim
         }
     }
 
-#define ORACLE_EVAL(ZETA, F_OUT)                                                                                       \
-    do                                                                                                                 \
-    {                                                                                                                  \
-        double _zeta = (ZETA);                                                                                         \
-        double _denom = 1.0 - _zeta * _zeta;                                                                           \
-        double _s = (r_s + _zeta * alpha * r_t) / _denom;                                                              \
-        double _t = (r_t + _zeta * inv_alpha * r_s) / _denom;                                                          \
-        double _sv = 0.0;                                                                                              \
-        for (int _m = 0; _m < k; ++_m)                                                                                 \
-        {                                                                                                              \
-            double _dm = variable_rescaling[start + _m];                                                               \
-            double _Ds = d_st / _dm;                                                                                   \
-            double _qm = Q_diag[start + _m];                                                                           \
-            double _wm = 1.0 + tau * _qm;                                                                              \
-            if (!(_wm > W_FLOOR))                                                                                      \
-                _wm = W_FLOOR;                                                                                         \
-            double _Dh2 = _Ds * _Ds * sigma / _wm;                                                                     \
-            double _rv = pdhg_primal[start + _m];                                                                      \
-            double _vz = _rv / (1.0 + _zeta * _Dh2);                                                                   \
-            double _tm = _Ds * _vz;                                                                                    \
-            _sv += _tm * _tm;                                                                                          \
-        }                                                                                                              \
-        (F_OUT) = _sv - 2.0 * _s * _t;                                                                                 \
+#define ORACLE_EVAL(ZETA, F_OUT, DF_OUT, SCALE_OUT)                                                                \
+    do                                                                                                             \
+    {                                                                                                              \
+        double _zeta = (ZETA);                                                                                     \
+        double _denom = 1.0 - _zeta * _zeta;                                                                       \
+        double _s = (r_s + _zeta * alpha * r_t) / _denom;                                                          \
+        double _t = (r_t + _zeta * inv_alpha * r_s) / _denom;                                                      \
+        double _sv = 0.0;                                                                                          \
+        double _derivative = 0.0;                                                                                  \
+        for (int _m = 0; _m < k; ++_m)                                                                             \
+        {                                                                                                          \
+            double _dm = variable_rescaling[start + _m];                                                           \
+            double _Ds = d_st / _dm;                                                                               \
+            double _qm = Q_diag[start + _m];                                                                       \
+            double _wm = 1.0 + tau * _qm;                                                                          \
+            if (!(_wm > W_FLOOR))                                                                                  \
+                _wm = W_FLOOR;                                                                                     \
+            double _Dh2 = _Ds * _Ds * sigma / _wm;                                                                 \
+            double _rv = pdhg_primal[start + _m];                                                                  \
+            double _vz = _rv / (1.0 + _zeta * _Dh2);                                                               \
+            double _tm = _Ds * _vz;                                                                                \
+            _sv += _tm * _tm;                                                                                      \
+            _derivative -= 2.0 * _tm * _tm * _Dh2 / (1.0 + _zeta * _Dh2);                                          \
+        }                                                                                                          \
+        (F_OUT) = _sv - 2.0 * _s * _t;                                                                             \
+        (DF_OUT) = _derivative - 2.0 * (alpha * r_t * _t + inv_alpha * r_s * _s + 4.0 * _zeta * _s * _t) / _denom; \
+        (SCALE_OUT) = fmax(_sv, fabs(2.0 * _s * _t));                                                              \
     } while (0)
 
+    double derivative, scale;
     if (need_doubling)
     {
         double f_hi;
         for (int dbl = 0; dbl < 60; ++dbl)
         {
-            ORACLE_EVAL(hi, f_hi);
+            ORACLE_EVAL(hi, f_hi, derivative, scale);
             if (f_hi >= 0.0)
                 break;
             lo = hi;
@@ -1980,59 +2181,19 @@ __global__ void project_rotated_soc_diag_q_kernel(double *__restrict__ pdhg_prim
     }
 
     double warm_zeta = warm_start[blk];
-    if (warm_zeta > lo && warm_zeta < hi)
-    {
-        double f_w;
-        ORACLE_EVAL(warm_zeta, f_w);
-        if (fabs(f_w) < 1e-12)
-        {
-            double zeta = warm_zeta;
-            double denom = 1.0 - zeta * zeta;
-            double s_new = (r_s + zeta * alpha * r_t) / denom;
-            double t_new = (r_t + zeta * inv_alpha * r_s) / denom;
-            for (int m = 0; m < k; ++m)
-            {
-                double d_m = variable_rescaling[start + m];
-                double Ds = d_st / d_m;
-                double q_m = Q_diag[start + m];
-                double w_m = 1.0 + tau * q_m;
-                if (!(w_m > W_FLOOR))
-                    w_m = W_FLOOR;
-                double Dh2 = Ds * Ds * sigma / w_m;
-                double rv = pdhg_primal[start + m];
-                pdhg_primal[start + m] = rv / (1.0 + zeta * Dh2);
-            }
-            pdhg_primal[start + k] = s_new;
-            pdhg_primal[start + k + 1] = t_new;
-            for (int m = 0; m < len; ++m)
-            {
-                int idx = start + m;
-                double pv = pdhg_primal[idx];
-                reflected_primal[idx] = 2.0 * pv - current_primal[idx];
-            }
-            return;
-        }
-        if (bracket_kind == 0)
-        {
-            if (f_w < 0.0)
-                lo = warm_zeta;
-            else
-                hi = warm_zeta;
-        }
-        else
-        {
-            if (f_w > 0.0)
-                lo = warm_zeta;
-            else
-                hi = warm_zeta;
-        }
-    }
 
+    double mid = warm_zeta > lo && warm_zeta < hi ? warm_zeta : lo + 0.5 * (hi - lo);
     for (int it = 0; it < 80; ++it)
     {
-        double mid = 0.5 * (lo + hi);
+        if (mid == lo || mid == hi)
+            break;
         double f_m;
-        ORACLE_EVAL(mid, f_m);
+        ORACLE_EVAL(mid, f_m, derivative, scale);
+        if (isfinite(f_m) && fabs(f_m) <= 16.0 * DBL_EPSILON * scale)
+        {
+            lo = hi = mid;
+            break;
+        }
         if (bracket_kind == 0)
         {
             if (f_m < 0.0)
@@ -2049,6 +2210,15 @@ __global__ void project_rotated_soc_diag_q_kernel(double *__restrict__ pdhg_prim
         }
         if ((hi - lo) / (1.0 + fabs(hi) + fabs(lo)) < 1e-13)
             break;
+        double midpoint = lo + 0.5 * (hi - lo);
+        double next = mid - f_m / derivative;
+        if (isfinite(f_m) && isfinite(derivative) && derivative != 0.0 && next == mid)
+        {
+            lo = hi = mid;
+            break;
+        }
+        /* Reserve the final 64 iterations for bisection if Newton stalls. */
+        mid = it < 16 && isfinite(next) && next > lo && next < hi ? next : midpoint;
     }
     double zeta = 0.5 * (lo + hi);
     warm_start[blk] = zeta;
@@ -2071,12 +2241,13 @@ __global__ void project_rotated_soc_diag_q_kernel(double *__restrict__ pdhg_prim
     pdhg_primal[start + k] = s_new;
     pdhg_primal[start + k + 1] = t_new;
 
-    for (int m = 0; m < len; ++m)
-    {
-        int idx = start + m;
-        double pv = pdhg_primal[idx];
-        reflected_primal[idx] = 2.0 * pv - current_primal[idx];
-    }
+    if (reflected_primal)
+        for (int m = 0; m < len; ++m)
+        {
+            int idx = start + m;
+            double pv = pdhg_primal[idx];
+            reflected_primal[idx] = 2.0 * pv - current_primal[idx];
+        }
 #undef ORACLE_EVAL
 }
 
@@ -2095,15 +2266,18 @@ enum rotated_soc_block_mode
 };
 
 __global__ void project_rotated_soc_block_kernel(double *__restrict__ point,
+                                                 double *__restrict__ reflected_primal,
+                                                 const double *__restrict__ current_primal,
                                                  const double *__restrict__ rescaling,
                                                  const double *__restrict__ q_diag,
-                                                 double tau,
+                                                 const double *primal_step_size,
                                                  double *__restrict__ warm_start,
                                                  const int *__restrict__ start_idx,
                                                  const int *__restrict__ v_dim,
                                                  const char *__restrict__ is_fixed,
                                                  int num_cones)
 {
+    const double tau = q_diag ? *primal_step_size : 0.0;
     int cone = blockIdx.x;
     if (cone >= num_cones)
         return;
@@ -2157,6 +2331,7 @@ __global__ void project_rotated_soc_block_kernel(double *__restrict__ point,
     double unused2 = 0.0;
     cone_block_sum3(&local_free_objective, &unused, &unused2, scratch);
     local_max_omega = cone_block_max(local_max_omega, scratch);
+    /* Positive weights make a zero maximum equivalent to no free coordinates. */
 
     if (threadIdx.x == 0)
     {
@@ -2166,14 +2341,11 @@ __global__ void project_rotated_soc_block_kernel(double *__restrict__ point,
         t_input = point[t_index] / rescaling[t_index];
         omega_s = cone_section_weight(rescaling, q_diag, tau, s_index);
         omega_t = cone_section_weight(rescaling, q_diag, tau, t_index);
-        int free_count = 0;
-        for (int slot = 0; slot < k; ++slot)
-            free_count += !(is_fixed && is_fixed[start + slot]);
 
         if (fixed_s && fixed_t)
         {
             radius2 = fmax(0.0, 2.0 * s_input * t_input - fixed_norm2);
-            if (free_count == 0 || local_free_norm2 <= radius2)
+            if (local_max_omega == 0.0 || local_free_norm2 <= radius2)
                 mode = RSOC_BLOCK_IDENTITY;
             else if (!(radius2 > 0.0))
                 mode = RSOC_BLOCK_ZERO_FREE;
@@ -2191,7 +2363,7 @@ __global__ void project_rotated_soc_block_kernel(double *__restrict__ point,
                 mode = RSOC_BLOCK_ONE_ENDPOINT_ZERO;
             else if (free_endpoint >= 0.0 && fixed_norm2 + local_free_norm2 <= 2.0 * fixed_endpoint * free_endpoint)
                 mode = RSOC_BLOCK_IDENTITY;
-            else if (free_count == 0)
+            else if (local_max_omega == 0.0)
                 mode = RSOC_BLOCK_ONE_ENDPOINT_SCALAR;
             else
             {
@@ -2218,7 +2390,7 @@ __global__ void project_rotated_soc_block_kernel(double *__restrict__ point,
             {
                 double root_metric = sqrt(omega_s) * sqrt(omega_t);
                 double balance = sqrt(omega_s) * s_input + sqrt(omega_t) * t_input;
-                double balance_scale = 1.0 + fabs(sqrt(omega_s) * s_input) + fabs(sqrt(omega_t) * t_input);
+                double balance_scale = fabs(sqrt(omega_s) * s_input) + fabs(sqrt(omega_t) * t_input);
                 lambda = root_metric;
                 if (fabs(balance) <= 64.0 * DBL_EPSILON * balance_scale)
                     mode = RSOC_BLOCK_BALANCED;
@@ -2243,30 +2415,61 @@ __global__ void project_rotated_soc_block_kernel(double *__restrict__ point,
     __syncthreads();
 
     if (mode == RSOC_BLOCK_IDENTITY)
+    {
+        if (reflected_primal)
+            for (int slot = threadIdx.x; slot < k + 2; slot += blockDim.x)
+            {
+                int index = start + slot;
+                reflected_primal[index] = 2.0 * point[index] - current_primal[index];
+            }
         return;
+    }
     if (mode == RSOC_BLOCK_ZERO_FREE || mode == RSOC_BLOCK_APEX)
     {
         for (int slot = threadIdx.x; slot < k; slot += blockDim.x)
-            if (!(is_fixed && is_fixed[start + slot]))
-                point[start + slot] = 0.0;
-        if (mode == RSOC_BLOCK_APEX && threadIdx.x == 0)
         {
-            point[s_index] = 0.0;
-            point[t_index] = 0.0;
+            int index = start + slot;
+            if (!(is_fixed && is_fixed[index]))
+                point[index] = 0.0;
+            if (reflected_primal)
+                reflected_primal[index] = 2.0 * point[index] - current_primal[index];
+        }
+        if (threadIdx.x == 0)
+        {
+            if (mode == RSOC_BLOCK_APEX)
+            {
+                point[s_index] = 0.0;
+                point[t_index] = 0.0;
+            }
+            if (reflected_primal)
+            {
+                reflected_primal[s_index] = 2.0 * point[s_index] - current_primal[s_index];
+                reflected_primal[t_index] = 2.0 * point[t_index] - current_primal[t_index];
+            }
         }
         return;
     }
     if (mode == RSOC_BLOCK_ONE_ENDPOINT_ZERO)
     {
         for (int slot = threadIdx.x; slot < k; slot += blockDim.x)
-            if (!(is_fixed && is_fixed[start + slot]))
-                point[start + slot] = 0.0;
+        {
+            int index = start + slot;
+            if (!(is_fixed && is_fixed[index]))
+                point[index] = 0.0;
+            if (reflected_primal)
+                reflected_primal[index] = 2.0 * point[index] - current_primal[index];
+        }
         if (threadIdx.x == 0)
         {
             if (fixed_s)
                 point[t_index] = fmax(t_input, 0.0) * rescaling[t_index];
             else
                 point[s_index] = fmax(s_input, 0.0) * rescaling[s_index];
+            if (reflected_primal)
+            {
+                reflected_primal[s_index] = 2.0 * point[s_index] - current_primal[s_index];
+                reflected_primal[t_index] = 2.0 * point[t_index] - current_primal[t_index];
+            }
         }
         return;
     }
@@ -2281,7 +2484,18 @@ __global__ void project_rotated_soc_block_kernel(double *__restrict__ point,
                 point[t_index] = projected * rescaling[t_index];
             else
                 point[s_index] = projected * rescaling[s_index];
+            if (reflected_primal)
+            {
+                reflected_primal[s_index] = 2.0 * point[s_index] - current_primal[s_index];
+                reflected_primal[t_index] = 2.0 * point[t_index] - current_primal[t_index];
+            }
         }
+        if (reflected_primal)
+            for (int slot = threadIdx.x; slot < k; slot += blockDim.x)
+            {
+                int index = start + slot;
+                reflected_primal[index] = 2.0 * point[index] - current_primal[index];
+            }
         return;
     }
 
@@ -2380,12 +2594,25 @@ __global__ void project_rotated_soc_block_kernel(double *__restrict__ point,
                     lo = lambda;
                 else
                     hi = lambda;
+                double midpoint = lo + 0.5 * (hi - lo);
                 double next = lambda - f / derivative;
-                if (!isfinite(next) || !(next > lo && next < hi))
-                    next = 0.5 * (lo + hi);
-                done = fabs(f) <= 1e-13 * (1.0 + target) || hi - lo <= 1e-13 * (1.0 + hi + lo);
+                double residual_scale =
+                    fmax(fabs(target), mode == RSOC_BLOCK_FIXED_ENDPOINTS_ROOT ? norm2 : fixed_norm2 + norm2);
+                done = isfinite(f) &&
+                    (fabs(f) <= 16.0 * DBL_EPSILON * residual_scale ||
+                     hi - lo <= 1e-13 * (hi + lo) || midpoint == lo || midpoint == hi ||
+                     (isfinite(derivative) && derivative != 0.0 && next == lambda));
+                done = done || iteration == 29;
+                if (done && mode == RSOC_BLOCK_ONE_ENDPOINT_ROOT)
+                {
+                    double endpoint = (fixed_norm2 + norm2) / (2.0 * (fixed_s ? s_input : t_input));
+                    if (fixed_s)
+                        projected_t = endpoint;
+                    else
+                        projected_s = endpoint;
+                }
                 if (!done)
-                    lambda = next;
+                    lambda = isfinite(next) && next > lo && next < hi ? next : midpoint;
             }
             __syncthreads();
             if (done)
@@ -2394,44 +2621,13 @@ __global__ void project_rotated_soc_block_kernel(double *__restrict__ point,
 
         if (threadIdx.x == 0 && mode == RSOC_BLOCK_ONE_ENDPOINT_ROOT)
         {
-            double fixed_endpoint = fixed_s ? s_input : t_input;
-            double free_endpoint = fixed_s ? t_input : s_input;
-            double omega_endpoint = fixed_s ? omega_t : omega_s;
-            double projected = free_endpoint + lambda * fixed_endpoint / omega_endpoint;
             if (fixed_s)
-                point[t_index] = projected * rescaling[t_index];
+                point[t_index] = projected_t * rescaling[t_index];
             else
-                point[s_index] = projected * rescaling[s_index];
+                point[s_index] = projected_s * rescaling[s_index];
         }
     }
-    else if (mode == RSOC_BLOCK_BALANCED)
-    {
-        double norm2 = 0.0;
-        double dummy = 0.0;
-        double dummy2 = 0.0;
-        for (int slot = threadIdx.x; slot < k; slot += blockDim.x)
-        {
-            int index = start + slot;
-            if (is_fixed && is_fixed[index])
-                continue;
-            double omega = cone_section_weight(rescaling, q_diag, tau, index);
-            double value = (point[index] / rescaling[index]) * omega / (omega + lambda);
-            norm2 += value * value;
-        }
-        cone_block_sum3(&norm2, &dummy, &dummy2, scratch);
-        if (threadIdx.x == 0)
-        {
-            double root_metric = sqrt(omega_s) * sqrt(omega_t);
-            double product = 0.5 * root_metric * (fixed_norm2 + norm2);
-            double delta = sqrt(omega_s) * s_input;
-            double scaled_t = 0.5 * (-delta + sqrt(fmax(0.0, delta * delta + 4.0 * product)));
-            double scaled_s = scaled_t + delta;
-            projected_s = scaled_s / sqrt(omega_s);
-            projected_t = scaled_t / sqrt(omega_t);
-        }
-        __syncthreads();
-    }
-    else
+    else if (mode == RSOC_BLOCK_FREE_ROOT)
     {
         if (!lower_branch)
         {
@@ -2516,32 +2712,26 @@ __global__ void project_rotated_soc_block_kernel(double *__restrict__ point,
                     lo = lambda;
                 else
                     hi = lambda;
+                double midpoint = lo + 0.5 * (hi - lo);
                 double next = lambda - f / derivative;
-                if (!isfinite(next) || !(next > lo && next < hi))
-                    next = 0.5 * (lo + hi);
                 done = isfinite(f) &&
-                    (fabs(f) <= 1e-13 * (1.0 + fixed_norm2 + norm2 + 2.0 * s * t) ||
-                     hi - lo <= 1e-13 * (1.0 + hi + lo));
+                    (fabs(f) <= 16.0 * DBL_EPSILON * fmax(fixed_norm2 + norm2, fabs(2.0 * s * t)) ||
+                     hi - lo <= 1e-13 * (hi + lo) || midpoint == lo || midpoint == hi ||
+                     (isfinite(derivative) && derivative != 0.0 && next == lambda));
+                done = done || iteration == 39;
                 if (!done)
-                    lambda = next;
+                    lambda = isfinite(next) && next > lo && next < hi ? next : midpoint;
             }
             __syncthreads();
             if (done)
                 break;
         }
-        if (threadIdx.x == 0)
-        {
-            double determinant = omega_s * omega_t - lambda * lambda;
-            projected_s = omega_t * (omega_s * s_input + lambda * t_input) / determinant;
-            projected_t = omega_s * (omega_t * t_input + lambda * s_input) / determinant;
-        }
-        __syncthreads();
     }
 
     if (mode == RSOC_BLOCK_BALANCED || mode == RSOC_BLOCK_FREE_ROOT)
     {
         double smooth_vector_objective = 0.0;
-        double dummy = 0.0;
+        double norm2 = 0.0;
         double dummy2 = 0.0;
         for (int slot = threadIdx.x; slot < k; slot += blockDim.x)
         {
@@ -2552,9 +2742,20 @@ __global__ void project_rotated_soc_block_kernel(double *__restrict__ point,
             double input = point[index] / rescaling[index];
             double value = input * omega / (omega + lambda);
             double delta = value - input;
+            norm2 += value * value;
             smooth_vector_objective += omega * delta * delta;
         }
-        cone_block_sum3(&smooth_vector_objective, &dummy, &dummy2, scratch);
+        cone_block_sum3(&smooth_vector_objective, &norm2, &dummy2, scratch);
+        if (threadIdx.x == 0)
+        {
+            double root_metric = sqrt(omega_s) * sqrt(omega_t);
+            double difference = (sqrt(omega_s) * s_input - sqrt(omega_t) * t_input) / (1.0 + lambda / root_metric);
+            double product = 0.5 * root_metric * (fixed_norm2 + norm2);
+            double larger = 0.5 * fabs(difference) + 0.5 * hypot(difference, 2.0 * sqrt(product));
+            double smaller = larger > 0.0 ? product / larger : 0.0;
+            projected_s = (difference >= 0.0 ? larger : smaller) / sqrt(omega_s);
+            projected_t = (difference >= 0.0 ? smaller : larger) / sqrt(omega_t);
+        }
         if (threadIdx.x == 0 && fixed_norm2 == 0.0)
         {
             double smooth_objective = smooth_vector_objective +
@@ -2585,8 +2786,13 @@ __global__ void project_rotated_soc_block_kernel(double *__restrict__ point,
     if (mode == RSOC_BLOCK_AXIS)
     {
         for (int slot = threadIdx.x; slot < k; slot += blockDim.x)
-            if (!(is_fixed && is_fixed[start + slot]))
-                point[start + slot] = 0.0;
+        {
+            int index = start + slot;
+            if (!(is_fixed && is_fixed[index]))
+                point[index] = 0.0;
+            if (reflected_primal)
+                reflected_primal[index] = 2.0 * point[index] - current_primal[index];
+        }
     }
     else
     {
@@ -2598,14 +2804,24 @@ __global__ void project_rotated_soc_block_kernel(double *__restrict__ point,
                 double omega = cone_section_weight(rescaling, q_diag, tau, index);
                 point[index] *= omega / (omega + lambda);
             }
+            if (reflected_primal)
+                reflected_primal[index] = 2.0 * point[index] - current_primal[index];
         }
         if (warm_start && threadIdx.x == 0)
             warm_start[cone] = lambda;
     }
-    if (threadIdx.x == 0 && (mode == RSOC_BLOCK_BALANCED || mode == RSOC_BLOCK_FREE_ROOT || mode == RSOC_BLOCK_AXIS))
+    if (threadIdx.x == 0)
     {
-        point[s_index] = projected_s * rescaling[s_index];
-        point[t_index] = projected_t * rescaling[t_index];
+        if (mode == RSOC_BLOCK_BALANCED || mode == RSOC_BLOCK_FREE_ROOT || mode == RSOC_BLOCK_AXIS)
+        {
+            point[s_index] = projected_s * rescaling[s_index];
+            point[t_index] = projected_t * rescaling[t_index];
+        }
+        if (reflected_primal)
+        {
+            reflected_primal[s_index] = 2.0 * point[s_index] - current_primal[s_index];
+            reflected_primal[t_index] = 2.0 * point[t_index] - current_primal[t_index];
+        }
     }
 }
 
@@ -2652,7 +2868,7 @@ __device__ static inline void rotated_soc_grid_free_endpoints(const double *poin
 __global__ void initialize_rotated_soc_grid_weighted_kernel(const double *__restrict__ point,
                                                             const double *__restrict__ rescaling,
                                                             const double *__restrict__ q_diag,
-                                                            double tau,
+                                                            const double *primal_step_size,
                                                             double *__restrict__ workspace,
                                                             const int *__restrict__ start_idx,
                                                             const int *__restrict__ v_dim,
@@ -2660,6 +2876,7 @@ __global__ void initialize_rotated_soc_grid_weighted_kernel(const double *__rest
                                                             int num_cones,
                                                             int blocks_per_cone)
 {
+    const double tau = q_diag ? *primal_step_size : 0.0;
     int cone = blockIdx.x / blocks_per_cone;
     if (cone >= num_cones)
         return;
@@ -2669,7 +2886,6 @@ __global__ void initialize_rotated_soc_grid_weighted_kernel(const double *__rest
     double fixed_norm2 = 0.0;
     double free_norm2 = 0.0;
     double polar_norm2 = 0.0;
-    double free_count = 0.0;
     double max_omega = 0.0;
     for (int slot = part * blockDim.x + threadIdx.x; slot < k; slot += blocks_per_cone * blockDim.x)
     {
@@ -2682,22 +2898,17 @@ __global__ void initialize_rotated_soc_grid_weighted_kernel(const double *__rest
             double omega = cone_section_weight(rescaling, q_diag, tau, index);
             free_norm2 += value * value;
             polar_norm2 += (omega * value) * (omega * value);
-            free_count += 1.0;
             max_omega = fmax(max_omega, omega);
         }
     }
     __shared__ double scratch[96];
     cone_block_sum3(&fixed_norm2, &free_norm2, &polar_norm2, scratch);
-    double unused = 0.0;
-    double unused2 = 0.0;
-    cone_block_sum3(&free_count, &unused, &unused2, scratch);
     max_omega = cone_block_max(max_omega, scratch);
     if (threadIdx.x == 0)
     {
         atomicAdd(workspace + num_cones + cone, fixed_norm2);
         atomicAdd(workspace + 2 * num_cones + cone, free_norm2);
         atomicAdd(workspace + 3 * num_cones + cone, polar_norm2);
-        atomicAdd(workspace + 4 * num_cones + cone, free_count);
         cone_atomic_max_positive(workspace + 5 * num_cones + cone, max_omega);
     }
 }
@@ -2705,13 +2916,14 @@ __global__ void initialize_rotated_soc_grid_weighted_kernel(const double *__rest
 __global__ void finalize_rotated_soc_grid_weighted_initialization_kernel(const double *__restrict__ point,
                                                                          const double *__restrict__ rescaling,
                                                                          const double *__restrict__ q_diag,
-                                                                         double tau,
+                                                                         const double *primal_step_size,
                                                                          double *__restrict__ workspace,
                                                                          const int *__restrict__ start_idx,
                                                                          const int *__restrict__ v_dim,
                                                                          const char *__restrict__ is_fixed,
                                                                          int num_cones)
 {
+    const double tau = q_diag ? *primal_step_size : 0.0;
     int cone = blockIdx.x * blockDim.x + threadIdx.x;
     if (cone >= num_cones)
         return;
@@ -2725,7 +2937,6 @@ __global__ void finalize_rotated_soc_grid_weighted_initialization_kernel(const d
     double fixed_norm2 = workspace[num_cones + cone];
     double free_norm2 = workspace[2 * num_cones + cone];
     double polar_norm2 = workspace[3 * num_cones + cone];
-    int free_count = (int)workspace[4 * num_cones + cone];
     double max_omega = workspace[5 * num_cones + cone];
     double s = point[s_index] / rescaling[s_index];
     double t = point[t_index] / rescaling[t_index];
@@ -2740,7 +2951,7 @@ __global__ void finalize_rotated_soc_grid_weighted_initialization_kernel(const d
     if (fixed_s && fixed_t)
     {
         constant = fmax(0.0, 2.0 * s * t - fixed_norm2);
-        if (free_count == 0 || free_norm2 <= constant)
+        if (max_omega == 0.0 || free_norm2 <= constant)
             selected_mode = RSOC_GRID_IDENTITY;
         else if (!(constant > 0.0))
             selected_mode = RSOC_GRID_ZERO_FREE;
@@ -2768,7 +2979,7 @@ __global__ void finalize_rotated_soc_grid_weighted_initialization_kernel(const d
             selected_mode = RSOC_GRID_ONE_ENDPOINT_ZERO;
         else if (free_endpoint >= 0.0 && fixed_norm2 + free_norm2 <= 2.0 * fixed_endpoint * free_endpoint)
             selected_mode = RSOC_GRID_IDENTITY;
-        else if (free_count == 0)
+        else if (max_omega == 0.0)
             selected_mode = RSOC_GRID_ONE_ENDPOINT_SCALAR;
         else
         {
@@ -2809,7 +3020,7 @@ __global__ void finalize_rotated_soc_grid_weighted_initialization_kernel(const d
             double scaled_s = sqrt_omega_s * s;
             double scaled_t = sqrt_omega_t * t;
             double balance = scaled_s + scaled_t;
-            double balance_scale = 1.0 + fabs(scaled_s) + fabs(scaled_t);
+            double balance_scale = fabs(scaled_s) + fabs(scaled_t);
             if (fabs(balance) <= 64.0 * DBL_EPSILON * balance_scale)
             {
                 selected_mode = RSOC_GRID_BALANCED_EVAL;
@@ -2852,7 +3063,7 @@ __global__ void finalize_rotated_soc_grid_weighted_initialization_kernel(const d
 __global__ void reduce_rotated_soc_grid_weighted_root_kernel(const double *__restrict__ point,
                                                              const double *__restrict__ rescaling,
                                                              const double *__restrict__ q_diag,
-                                                             double tau,
+                                                             const double *primal_step_size,
                                                              double *__restrict__ workspace,
                                                              const int *__restrict__ start_idx,
                                                              const int *__restrict__ v_dim,
@@ -2860,6 +3071,7 @@ __global__ void reduce_rotated_soc_grid_weighted_root_kernel(const double *__res
                                                              int num_cones,
                                                              int blocks_per_cone)
 {
+    const double tau = q_diag ? *primal_step_size : 0.0;
     int cone = blockIdx.x / blocks_per_cone;
     if (cone >= num_cones)
         return;
@@ -2899,13 +3111,15 @@ __global__ void reduce_rotated_soc_grid_weighted_root_kernel(const double *__res
 __global__ void finalize_rotated_soc_grid_weighted_root_kernel(const double *__restrict__ point,
                                                                const double *__restrict__ rescaling,
                                                                const double *__restrict__ q_diag,
-                                                               double tau,
+                                                               const double *primal_step_size,
                                                                double *__restrict__ workspace,
                                                                const int *__restrict__ start_idx,
                                                                const int *__restrict__ v_dim,
                                                                const char *__restrict__ is_fixed,
-                                                               int num_cones)
+                                                               int num_cones,
+                                                               bool last_iteration)
 {
+    const double tau = q_diag ? *primal_step_size : 0.0;
     int cone = blockIdx.x * blockDim.x + threadIdx.x;
     if (cone >= num_cones)
         return;
@@ -2926,6 +3140,7 @@ __global__ void finalize_rotated_soc_grid_weighted_root_kernel(const double *__r
     double omega_s_value = cone_section_weight(rescaling, q_diag, tau, s_index);
     double omega_t_value = cone_section_weight(rescaling, q_diag, tau, t_index);
     double lambda_value = workspace[cone];
+    double evaluated_lambda = lambda_value;
     double sum = workspace[num_cones + cone];
     double derivative = workspace[2 * num_cones + cone];
     double constant = workspace[5 * num_cones + cone];
@@ -2956,14 +3171,16 @@ __global__ void finalize_rotated_soc_grid_weighted_root_kernel(const double *__r
                 lower = lambda_value;
             else
                 upper = lambda_value;
-            bool converged = fabs(f) <= 1e-13 * (1.0 + constant) || upper - lower <= 1e-13 * (1.0 + upper + lower);
+            double midpoint = lower + 0.5 * (upper - lower);
+            double next = lambda_value - f / derivative;
+            bool converged = isfinite(f) &&
+                (fabs(f) <= 16.0 * DBL_EPSILON * fmax(sum, constant) ||
+                 upper - lower <= 1e-13 * (upper + lower) || midpoint == lower || midpoint == upper ||
+                 (isfinite(derivative) && derivative != 0.0 && next == lambda_value));
             if (converged)
                 selected_mode = RSOC_GRID_FIXED_APPLY;
             else
-            {
-                double next = lambda_value - f / derivative;
-                lambda_value = isfinite(next) && next > lower && next < upper ? next : 0.5 * (lower + upper);
-            }
+                lambda_value = isfinite(next) && next > lower && next < upper ? next : midpoint;
         }
     }
     else if (selected_mode == RSOC_GRID_ONE_EXPAND || selected_mode == RSOC_GRID_ONE_ROOT)
@@ -2994,25 +3211,20 @@ __global__ void finalize_rotated_soc_grid_weighted_root_kernel(const double *__r
                 lower = lambda_value;
             else
                 upper = lambda_value;
-            bool converged =
-                fabs(f) <= 1e-13 * (1.0 + constant + sum) || upper - lower <= 1e-13 * (1.0 + upper + lower);
+            double midpoint = lower + 0.5 * (upper - lower);
+            double next = lambda_value - f / derivative;
+            bool converged = isfinite(f) &&
+                (fabs(f) <= 16.0 * DBL_EPSILON * fmax(constant + sum, fabs(2.0 * fixed_endpoint * projected_endpoint)) ||
+                 upper - lower <= 1e-13 * (upper + lower) || midpoint == lower || midpoint == upper ||
+                 (isfinite(derivative) && derivative != 0.0 && next == lambda_value));
             if (converged)
                 selected_mode = RSOC_GRID_ONE_APPLY;
             else
-            {
-                double next = lambda_value - f / derivative;
-                lambda_value = isfinite(next) && next > lower && next < upper ? next : 0.5 * (lower + upper);
-            }
+                lambda_value = isfinite(next) && next > lower && next < upper ? next : midpoint;
         }
     }
     else if (selected_mode == RSOC_GRID_BALANCED_EVAL)
     {
-        double root_metric = sqrt(omega_s_value) * sqrt(omega_t_value);
-        double product = 0.5 * root_metric * (constant + sum);
-        double delta = sqrt(omega_s_value) * s_input_value;
-        double scaled_t = 0.5 * (-delta + sqrt(fmax(0.0, delta * delta + 4.0 * product)));
-        workspace[6 * num_cones + cone] = (scaled_t + delta) / sqrt(omega_s_value);
-        workspace[7 * num_cones + cone] = scaled_t / sqrt(omega_t_value);
         selected_mode = RSOC_GRID_BALANCED_APPLY;
     }
     else
@@ -3052,32 +3264,54 @@ __global__ void finalize_rotated_soc_grid_weighted_root_kernel(const double *__r
                 lower = lambda_value;
             else
                 upper = lambda_value;
+            double midpoint = lower + 0.5 * (upper - lower);
+            double next = lambda_value - f / derivative;
             bool converged = isfinite(f) &&
-                (fabs(f) <= 1e-13 * (1.0 + constant + sum + 2.0 * projected_s_value * projected_t_value) ||
-                 upper - lower <= 1e-13 * (1.0 + upper + lower));
+                (fabs(f) <= 16.0 * DBL_EPSILON * fmax(constant + sum, fabs(2.0 * projected_s_value * projected_t_value)) ||
+                 upper - lower <= 1e-13 * (upper + lower) || midpoint == lower || midpoint == upper ||
+                 (isfinite(derivative) && derivative != 0.0 && next == lambda_value));
             if (converged)
                 selected_mode = RSOC_GRID_FREE_APPLY;
             else
-            {
-                double next = lambda_value - f / derivative;
-                lambda_value = isfinite(next) && next > lower && next < upper ? next : 0.5 * (lower + upper);
-            }
+                lambda_value = isfinite(next) && next > lower && next < upper ? next : midpoint;
         }
     }
 
+    /* On the final evaluation retain the multiplier whose vector norm was
+       reduced. Finished roots reuse the bracket slots for stable endpoints. */
+    if (last_iteration)
+    {
+        if (selected_mode == RSOC_GRID_FIXED_EXPAND || selected_mode == RSOC_GRID_FIXED_ROOT)
+            selected_mode = RSOC_GRID_FIXED_APPLY;
+        else if (selected_mode == RSOC_GRID_ONE_EXPAND || selected_mode == RSOC_GRID_ONE_ROOT)
+            selected_mode = RSOC_GRID_ONE_APPLY;
+        else if (selected_mode == RSOC_GRID_FREE_EXPAND || selected_mode == RSOC_GRID_FREE_ROOT)
+            selected_mode = RSOC_GRID_FREE_APPLY;
+        lambda_value = evaluated_lambda;
+    }
+    if (selected_mode == RSOC_GRID_ONE_APPLY)
+        lower = (constant + sum) / (2.0 * (fixed_s ? s_input_value : t_input_value));
+    else if (selected_mode == RSOC_GRID_FREE_APPLY || selected_mode == RSOC_GRID_BALANCED_APPLY)
+    {
+        double root_metric = sqrt(omega_s_value) * sqrt(omega_t_value);
+        double difference = (sqrt(omega_s_value) * s_input_value - sqrt(omega_t_value) * t_input_value) /
+            (1.0 + lambda_value / root_metric);
+        double product = 0.5 * root_metric * (constant + sum);
+        double larger = 0.5 * fabs(difference) + 0.5 * hypot(difference, 2.0 * sqrt(product));
+        double smaller = larger > 0.0 ? product / larger : 0.0;
+        lower = (difference >= 0.0 ? larger : smaller) / sqrt(omega_s_value);
+        upper = (difference >= 0.0 ? smaller : larger) / sqrt(omega_t_value);
+    }
     workspace[cone] = lambda_value;
     workspace[4 * num_cones + cone] = (double)selected_mode;
-    if (selected_mode != RSOC_GRID_BALANCED_APPLY)
-    {
-        workspace[6 * num_cones + cone] = lower;
-        workspace[7 * num_cones + cone] = upper;
-    }
+    workspace[6 * num_cones + cone] = lower;
+    workspace[7 * num_cones + cone] = upper;
 }
 
 __global__ void reduce_rotated_soc_grid_axis_objective_kernel(const double *__restrict__ point,
                                                               const double *__restrict__ rescaling,
                                                               const double *__restrict__ q_diag,
-                                                              double tau,
+                                                              const double *primal_step_size,
                                                               double *__restrict__ workspace,
                                                               const int *__restrict__ start_idx,
                                                               const int *__restrict__ v_dim,
@@ -3085,6 +3319,7 @@ __global__ void reduce_rotated_soc_grid_axis_objective_kernel(const double *__re
                                                               int num_cones,
                                                               int blocks_per_cone)
 {
+    const double tau = q_diag ? *primal_step_size : 0.0;
     int cone = blockIdx.x / blocks_per_cone;
     if (cone >= num_cones || workspace[5 * num_cones + cone] != 0.0)
         return;
@@ -3123,12 +3358,13 @@ __global__ void reduce_rotated_soc_grid_axis_objective_kernel(const double *__re
 __global__ void finalize_rotated_soc_grid_axis_objective_kernel(const double *__restrict__ point,
                                                                 const double *__restrict__ rescaling,
                                                                 const double *__restrict__ q_diag,
-                                                                double tau,
+                                                                const double *primal_step_size,
                                                                 double *__restrict__ workspace,
                                                                 const int *__restrict__ start_idx,
                                                                 const int *__restrict__ v_dim,
                                                                 int num_cones)
 {
+    const double tau = q_diag ? *primal_step_size : 0.0;
     int cone = blockIdx.x * blockDim.x + threadIdx.x;
     if (cone >= num_cones || workspace[5 * num_cones + cone] != 0.0)
         return;
@@ -3146,7 +3382,7 @@ __global__ void finalize_rotated_soc_grid_axis_objective_kernel(const double *__
     double omega_t_value = cone_section_weight(rescaling, q_diag, tau, t_index);
     double projected_s_value;
     double projected_t_value;
-    if (selected_mode == RSOC_GRID_BALANCED_APPLY)
+    if (selected_mode == RSOC_GRID_BALANCED_APPLY || selected_mode == RSOC_GRID_FREE_APPLY)
     {
         projected_s_value = workspace[6 * num_cones + cone];
         projected_t_value = workspace[7 * num_cones + cone];
@@ -3182,9 +3418,11 @@ __global__ void finalize_rotated_soc_grid_axis_objective_kernel(const double *__
 }
 
 __global__ void apply_rotated_soc_grid_weighted_kernel(double *__restrict__ point,
+                                                       double *__restrict__ reflected_primal,
+                                                       const double *__restrict__ current_primal,
                                                        const double *__restrict__ rescaling,
                                                        const double *__restrict__ q_diag,
-                                                       double tau,
+                                                       const double *primal_step_size,
                                                        const double *__restrict__ workspace,
                                                        const int *__restrict__ start_idx,
                                                        const int *__restrict__ v_dim,
@@ -3192,11 +3430,12 @@ __global__ void apply_rotated_soc_grid_weighted_kernel(double *__restrict__ poin
                                                        int num_cones,
                                                        int blocks_per_cone)
 {
+    const double tau = q_diag ? *primal_step_size : 0.0;
     int cone = blockIdx.x / blocks_per_cone;
     if (cone >= num_cones)
         return;
     int selected_mode = (int)workspace[4 * num_cones + cone];
-    if (selected_mode == RSOC_GRID_IDENTITY)
+    if (selected_mode == RSOC_GRID_IDENTITY && !reflected_primal)
         return;
     int part = blockIdx.x - cone * blocks_per_cone;
     int start = start_idx[cone];
@@ -3211,10 +3450,15 @@ __global__ void apply_rotated_soc_grid_weighted_kernel(double *__restrict__ poin
     if (zero_vector)
     {
         for (int slot = part * blockDim.x + threadIdx.x; slot < k; slot += blocks_per_cone * blockDim.x)
-            if (!(is_fixed && is_fixed[start + slot]))
-                point[start + slot] = 0.0;
+        {
+            int index = start + slot;
+            if (!(is_fixed && is_fixed[index]))
+                point[index] = 0.0;
+            if (reflected_primal)
+                reflected_primal[index] = 2.0 * point[index] - current_primal[index];
+        }
     }
-    else if (selected_mode != RSOC_GRID_ONE_ENDPOINT_SCALAR)
+    else if (selected_mode != RSOC_GRID_ONE_ENDPOINT_SCALAR && selected_mode != RSOC_GRID_IDENTITY)
     {
         double lambda_value = workspace[cone];
         for (int slot = part * blockDim.x + threadIdx.x; slot < k; slot += blocks_per_cone * blockDim.x)
@@ -3225,6 +3469,16 @@ __global__ void apply_rotated_soc_grid_weighted_kernel(double *__restrict__ poin
                 double omega = cone_section_weight(rescaling, q_diag, tau, index);
                 point[index] *= omega / (omega + lambda_value);
             }
+            if (reflected_primal)
+                reflected_primal[index] = 2.0 * point[index] - current_primal[index];
+        }
+    }
+    else if (reflected_primal)
+    {
+        for (int slot = part * blockDim.x + threadIdx.x; slot < k; slot += blocks_per_cone * blockDim.x)
+        {
+            int index = start + slot;
+            reflected_primal[index] = 2.0 * point[index] - current_primal[index];
         }
     }
 
@@ -3250,8 +3504,12 @@ __global__ void apply_rotated_soc_grid_weighted_kernel(double *__restrict__ poin
             point[s_index] = 0.0;
             point[t_index] = 0.0;
         }
-        else if (selected_mode == RSOC_GRID_ONE_EXPAND || selected_mode == RSOC_GRID_ONE_ROOT ||
-                 selected_mode == RSOC_GRID_ONE_APPLY)
+        else if (selected_mode == RSOC_GRID_ONE_APPLY)
+        {
+            int free_index = fixed_s ? t_index : s_index;
+            point[free_index] = workspace[6 * num_cones + cone] * rescaling[free_index];
+        }
+        else if (selected_mode == RSOC_GRID_ONE_EXPAND || selected_mode == RSOC_GRID_ONE_ROOT)
         {
             double lambda_value = workspace[cone];
             double fixed_endpoint = fixed_s ? point[s_index] / rescaling[s_index] : point[t_index] / rescaling[t_index];
@@ -3260,15 +3518,15 @@ __global__ void apply_rotated_soc_grid_weighted_kernel(double *__restrict__ poin
             double omega = cone_section_weight(rescaling, q_diag, tau, free_index);
             point[free_index] = (input + lambda_value * fixed_endpoint / omega) * rescaling[free_index];
         }
-        else if (selected_mode == RSOC_GRID_BALANCED_APPLY || selected_mode == RSOC_GRID_AXIS)
+        else if (selected_mode == RSOC_GRID_BALANCED_APPLY || selected_mode == RSOC_GRID_FREE_APPLY ||
+                 selected_mode == RSOC_GRID_AXIS)
         {
             if (!fixed_s)
                 point[s_index] = workspace[6 * num_cones + cone] * rescaling[s_index];
             if (!fixed_t)
                 point[t_index] = workspace[7 * num_cones + cone] * rescaling[t_index];
         }
-        else if (selected_mode == RSOC_GRID_FREE_EXPAND || selected_mode == RSOC_GRID_FREE_ROOT ||
-                 selected_mode == RSOC_GRID_FREE_APPLY)
+        else if (selected_mode == RSOC_GRID_FREE_EXPAND || selected_mode == RSOC_GRID_FREE_ROOT)
         {
             double projected_s;
             double projected_t;
@@ -3277,72 +3535,87 @@ __global__ void apply_rotated_soc_grid_weighted_kernel(double *__restrict__ poin
             point[s_index] = projected_s * rescaling[s_index];
             point[t_index] = projected_t * rescaling[t_index];
         }
+        if (reflected_primal)
+        {
+            reflected_primal[s_index] = 2.0 * point[s_index] - current_primal[s_index];
+            reflected_primal[t_index] = 2.0 * point[t_index] - current_primal[t_index];
+        }
     }
 }
 
 static void launch_rotated_thread_proj(
-    double *p, const double *vr, double *ws, const int *si, const int *vd, const double *pa, const char *isf, int n)
+    double *p, double *rp, const double *cp, const double *vr, double *ws,
+    const int *si, const int *vd, const double *pa, const char *isf, int n, void *stream)
 {
     (void)pa;
     int t = THREADS_PER_BLOCK;
     int b = (n + t - 1) / t;
-    project_rotated_soc_kernel<<<b, t>>>(p, vr, ws, si, vd, isf, n);
+    project_rotated_soc_kernel<<<b, t, 0, (cudaStream_t)stream>>>(p, rp, cp, vr, ws, si, vd, isf, n);
 }
 static void launch_rotated_warp_proj(
-    double *p, const double *vr, double *ws, const int *si, const int *vd, const double *pa, const char *isf, int n)
+    double *p, double *rp, const double *cp, const double *vr, double *ws,
+    const int *si, const int *vd, const double *pa, const char *isf, int n, void *stream)
 {
     (void)pa;
     int t = THREADS_PER_BLOCK;
     int b = (n * 32 + t - 1) / t;
-    project_rotated_soc_warp_kernel<<<b, t>>>(p, vr, ws, si, vd, isf, n);
+    project_rotated_soc_warp_kernel<<<b, t, 0, (cudaStream_t)stream>>>(p, rp, cp, vr, ws, si, vd, isf, n);
 }
 static void launch_rotated_block_proj(
-    double *p, const double *vr, double *ws, const int *si, const int *vd, const double *pa, const char *isf, int n)
+    double *p, double *rp, const double *cp, const double *vr, double *ws,
+    const int *si, const int *vd, const double *pa, const char *isf, int n, void *stream)
 {
     (void)pa;
-    project_rotated_soc_block_kernel<<<n, THREADS_PER_BLOCK>>>(p, vr, NULL, 0.0, ws, si, vd, isf, n);
+    project_rotated_soc_block_kernel<<<n, THREADS_PER_BLOCK, 0, (cudaStream_t)stream>>>(p, rp, cp, vr, NULL, NULL, ws, si, vd, isf, n);
 }
 static void launch_rotated_grid_weighted_impl(double *p,
+                                              double *rp,
+                                              const double *cp,
                                               const double *vr,
                                               const double *qd,
-                                              double tau,
+                                              const double *primal_step_size,
                                               double *ws,
                                               const int *si,
                                               const int *vd,
                                               const char *isf,
-                                              int n)
+                                              int n,
+                                              void *stream)
 {
     int threads = THREADS_PER_BLOCK;
     int blocks_per_cone = PDHCG_LARGE_CONE_BLOCKS_PER_CONE;
     int blocks = n * blocks_per_cone;
-    CUDA_CHECK(cudaMemsetAsync(ws + n, 0, (size_t)5 * n * sizeof(double)));
-    initialize_rotated_soc_grid_weighted_kernel<<<blocks, threads>>>(
-        p, vr, qd, tau, ws, si, vd, isf, n, blocks_per_cone);
-    finalize_rotated_soc_grid_weighted_initialization_kernel<<<(n + threads - 1) / threads, threads>>>(
-        p, vr, qd, tau, ws, si, vd, isf, n);
+    CUDA_CHECK(cudaMemsetAsync(ws + n, 0, (size_t)5 * n * sizeof(double), (cudaStream_t)stream));
+    initialize_rotated_soc_grid_weighted_kernel<<<blocks, threads, 0, (cudaStream_t)stream>>>(
+        p, vr, qd, primal_step_size, ws, si, vd, isf, n, blocks_per_cone);
+    finalize_rotated_soc_grid_weighted_initialization_kernel<<<(n + threads - 1) / threads, threads, 0, (cudaStream_t)stream>>>(
+        p, vr, qd, primal_step_size, ws, si, vd, isf, n);
     for (int iteration = 0; iteration < PDHCG_CONE_GRID_ROOT_ITERATIONS; ++iteration)
     {
-        CUDA_CHECK(cudaMemsetAsync(ws + n, 0, (size_t)2 * n * sizeof(double)));
-        reduce_rotated_soc_grid_weighted_root_kernel<<<blocks, threads>>>(
-            p, vr, qd, tau, ws, si, vd, isf, n, blocks_per_cone);
-        finalize_rotated_soc_grid_weighted_root_kernel<<<(n + threads - 1) / threads, threads>>>(
-            p, vr, qd, tau, ws, si, vd, isf, n);
+        CUDA_CHECK(cudaMemsetAsync(ws + n, 0, (size_t)2 * n * sizeof(double), (cudaStream_t)stream));
+        reduce_rotated_soc_grid_weighted_root_kernel<<<blocks, threads, 0, (cudaStream_t)stream>>>(
+            p, vr, qd, primal_step_size, ws, si, vd, isf, n, blocks_per_cone);
+        finalize_rotated_soc_grid_weighted_root_kernel<<<(n + threads - 1) / threads, threads, 0, (cudaStream_t)stream>>>(
+            p, vr, qd, primal_step_size, ws, si, vd, isf, n,
+            iteration + 1 == PDHCG_CONE_GRID_ROOT_ITERATIONS);
     }
-    CUDA_CHECK(cudaMemsetAsync(ws + n, 0, (size_t)2 * n * sizeof(double)));
-    reduce_rotated_soc_grid_axis_objective_kernel<<<blocks, threads>>>(
-        p, vr, qd, tau, ws, si, vd, isf, n, blocks_per_cone);
-    finalize_rotated_soc_grid_axis_objective_kernel<<<(n + threads - 1) / threads, threads>>>(
-        p, vr, qd, tau, ws, si, vd, n);
-    apply_rotated_soc_grid_weighted_kernel<<<blocks, threads>>>(p, vr, qd, tau, ws, si, vd, isf, n, blocks_per_cone);
+    CUDA_CHECK(cudaMemsetAsync(ws + n, 0, (size_t)2 * n * sizeof(double), (cudaStream_t)stream));
+    reduce_rotated_soc_grid_axis_objective_kernel<<<blocks, threads, 0, (cudaStream_t)stream>>>(
+        p, vr, qd, primal_step_size, ws, si, vd, isf, n, blocks_per_cone);
+    finalize_rotated_soc_grid_axis_objective_kernel<<<(n + threads - 1) / threads, threads, 0, (cudaStream_t)stream>>>(
+        p, vr, qd, primal_step_size, ws, si, vd, n);
+    apply_rotated_soc_grid_weighted_kernel<<<blocks, threads, 0, (cudaStream_t)stream>>>(
+        p, rp, cp, vr, qd, primal_step_size, ws, si, vd, isf, n, blocks_per_cone);
 }
 static void launch_rotated_grid_weighted_proj(
-    double *p, const double *vr, double *ws, const int *si, const int *vd, const double *pa, const char *isf, int n)
+    double *p, double *rp, const double *cp, const double *vr, double *ws,
+    const int *si, const int *vd, const double *pa, const char *isf, int n, void *stream)
 {
     (void)pa;
-    launch_rotated_grid_weighted_impl(p, vr, NULL, 0.0, ws, si, vd, isf, n);
+    launch_rotated_grid_weighted_impl(p, rp, cp, vr, NULL, NULL, ws, si, vd, isf, n, stream);
 }
 static void launch_rotated_grid_proj(
-    double *p, const double *vr, double *ws, const int *si, const int *vd, const double *pa, const char *isf, int n)
+    double *p, double *rp, const double *cp, const double *vr, double *ws,
+    const int *si, const int *vd, const double *pa, const char *isf, int n, void *stream)
 {
     (void)vr;
     (void)pa;
@@ -3350,10 +3623,10 @@ static void launch_rotated_grid_proj(
     int t = THREADS_PER_BLOCK;
     int blocks_per_cone = PDHCG_LARGE_CONE_BLOCKS_PER_CONE;
     int b = n * blocks_per_cone;
-    CUDA_CHECK(cudaMemsetAsync(ws, 0, (size_t)n * sizeof(double)));
-    project_rotated_soc_grid_reduce_kernel<<<b, t>>>(p, ws, si, vd, n, blocks_per_cone);
-    project_rotated_soc_grid_finalize_kernel<<<(n + t - 1) / t, t>>>(p, ws, si, vd, n);
-    project_rotated_soc_grid_apply_kernel<<<b, t>>>(p, ws, si, vd, n, blocks_per_cone);
+    CUDA_CHECK(cudaMemsetAsync(ws, 0, (size_t)n * sizeof(double), (cudaStream_t)stream));
+    project_rotated_soc_grid_reduce_kernel<<<b, t, 0, (cudaStream_t)stream>>>(p, ws, si, vd, n, blocks_per_cone);
+    project_rotated_soc_grid_finalize_kernel<<<(n + t - 1) / t, t, 0, (cudaStream_t)stream>>>(p, rp, cp, ws, si, vd, n);
+    project_rotated_soc_grid_apply_kernel<<<b, t, 0, (cudaStream_t)stream>>>(p, rp, cp, ws, si, vd, n, blocks_per_cone);
 }
 static void launch_rotated_thread_dual(double *dr,
                                        double *cr,
@@ -3421,52 +3694,53 @@ static void launch_rotated_thread_proj_diag_q(double *pp,
                                               const double *cp,
                                               const double *vr,
                                               const double *qd,
-                                              double tau,
+                                              const double *primal_step_size,
                                               double *ws,
                                               const int *si,
                                               const int *vd,
                                               const double *pa,
                                               const char *isf,
-                                              int n)
+                                              int n,
+                                              void *stream)
 {
     (void)pa;
     int t = THREADS_PER_BLOCK;
     int b = (n + t - 1) / t;
-    project_rotated_soc_diag_q_kernel<<<b, t>>>(pp, rp, cp, vr, qd, tau, ws, si, vd, isf, n);
+    project_rotated_soc_diag_q_kernel<<<b, t, 0, (cudaStream_t)stream>>>(pp, rp, cp, vr, qd, primal_step_size, ws, si, vd, isf, n);
 }
 static void launch_rotated_block_proj_diag_q(double *pp,
                                              double *rp,
                                              const double *cp,
                                              const double *vr,
                                              const double *qd,
-                                             double tau,
+                                             const double *primal_step_size,
                                              double *ws,
                                              const int *si,
                                              const int *vd,
                                              const double *pa,
                                              const char *isf,
-                                             int n)
+                                             int n,
+                                             void *stream)
 {
     (void)pa;
-    project_rotated_soc_block_kernel<<<n, THREADS_PER_BLOCK>>>(pp, vr, qd, tau, ws, si, vd, isf, n);
-    launch_cone_reflection(PROJ_METHOD_BLOCK, rp, pp, cp, si, vd, n);
+    project_rotated_soc_block_kernel<<<n, THREADS_PER_BLOCK, 0, (cudaStream_t)stream>>>(pp, rp, cp, vr, qd, primal_step_size, ws, si, vd, isf, n);
 }
 static void launch_rotated_grid_weighted_proj_diag_q(double *pp,
                                                      double *rp,
                                                      const double *cp,
                                                      const double *vr,
                                                      const double *qd,
-                                                     double tau,
+                                                     const double *primal_step_size,
                                                      double *ws,
                                                      const int *si,
                                                      const int *vd,
                                                      const double *pa,
                                                      const char *isf,
-                                                     int n)
+                                                     int n,
+                                                     void *stream)
 {
     (void)pa;
-    launch_rotated_grid_weighted_impl(pp, vr, qd, tau, ws, si, vd, isf, n);
-    launch_cone_reflection(PROJ_METHOD_GRID, rp, pp, cp, si, vd, n);
+    launch_rotated_grid_weighted_impl(pp, rp, cp, vr, qd, primal_step_size, ws, si, vd, isf, n, stream);
 }
 
 extern const cone_kernel_ops_t pdhcg_rsoc_cone_kernel_ops = {

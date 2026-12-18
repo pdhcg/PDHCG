@@ -44,6 +44,20 @@ static double safeguarded_spectral_estimate(double estimate)
     return fabs(estimate) / SPECTRAL_ESTIMATE_STEP_SAFETY;
 }
 
+static double compute_primal_step_size(const pdhg_solver_state_t *state)
+{
+    double step = state->step_size / state->primal_weight;
+    double inverse_step = state->primal_weight / state->step_size;
+    if (state->quadratic_objective_term->nonconvexity < 0)
+    {
+        step = fmax(step, -1.01 * state->quadratic_objective_term->nonconvexity) / 100;
+        inverse_step = 1.0 / step;
+    }
+    if (state->inner_solver->mode == INNER_SOLVER_LINEARIZED)
+        return 1.0 / (safeguarded_spectral_estimate(state->quadratic_objective_term->norm) + inverse_step);
+    return step;
+}
+
 static const double *cone_dual_residual_effective_obj(pdhg_solver_state_t *state)
 {
     if (state->cones.effective_objective_gradient)
@@ -83,7 +97,7 @@ static void augment_conic_projected_gradient_residual(pdhg_solver_state_t *state
                                                   state->variable_upper_bound,
                                                   step_size,
                                                   state->num_variables);
-    project_cone_runtime(state, &state->cones, state->delta_primal_solution, state->cones.residual_workspace);
+    project_cone_runtime(state, &state->cones, state->delta_primal_solution, NULL, state->cones.residual_workspace, NULL);
     pdhcg_device_augment_projected_gradient_residual(state->dual_residual,
                                                      state->pdhg_primal_solution,
                                                      state->delta_primal_solution,
@@ -136,7 +150,7 @@ static void compute_affine_cone_residuals(pdhg_solver_state_t *state,
     prepare_split_affine_cone_residuals(
         state, projection_point, state->primal_product, state->affine_cone_offset, state->pdhg_dual_solution);
 
-    project_cone_runtime(state, &state->affine_cones, projection_point, state->affine_cones.residual_workspace);
+    project_cone_runtime(state, &state->affine_cones, projection_point, NULL, state->affine_cones.residual_workspace, NULL);
     if (rows > 0)
     {
         pdhcg_device_finish_affine_residuals(state->primal_residual,
@@ -354,6 +368,7 @@ void lp_primal_update(pdhg_solver_state_t *state, double step_size)
         pdhcg_device_compute_lp_next_pdhg_primal_solution_major(state->current_primal_solution,
                                                                 state->pdhg_primal_solution,
                                                                 state->reflected_primal_solution,
+                                                                state->cones.coordinate_type,
                                                                 state->dual_product,
                                                                 state->objective_vector,
                                                                 state->variable_lower_bound,
@@ -384,6 +399,7 @@ void diag_q_primal_update(pdhg_solver_state_t *state, double step_size)
             state->current_primal_solution,
             state->pdhg_primal_solution,
             state->reflected_primal_solution,
+            state->cones.coordinate_type,
             state->quadratic_objective_term->diagonal_objective_matrix,
             state->dual_product,
             state->objective_vector,
@@ -473,7 +489,7 @@ void primal_BB_step_size_update(pdhg_solver_state_t *state, double step_size)
 
     if (state->has_variable_cones)
     {
-        project_cone_runtime(state, &state->cones, state->pdhg_primal_solution, state->cones.projection_workspace);
+        project_cone_runtime(state, &state->cones, state->pdhg_primal_solution, NULL, state->cones.projection_workspace, NULL);
         pdhcg_device_vector_sub(
             bb->direction, state->pdhg_primal_solution, state->current_primal_solution, state->num_variables);
     }
@@ -560,7 +576,7 @@ void primal_BB_step_size_update(pdhg_solver_state_t *state, double step_size)
 
         if (state->has_variable_cones && state->cones.bb_primal_snapshot)
         {
-            project_cone_runtime(state, &state->cones, state->pdhg_primal_solution, state->cones.projection_workspace);
+            project_cone_runtime(state, &state->cones, state->pdhg_primal_solution, NULL, state->cones.projection_workspace, NULL);
             pdhcg_device_vector_sub(
                 bb->direction, state->pdhg_primal_solution, state->cones.bb_primal_snapshot, state->num_variables);
         }
@@ -570,19 +586,16 @@ void primal_BB_step_size_update(pdhg_solver_state_t *state, double step_size)
 
     pdhcg_device_set_pointer_mode(state->blas_handle, PDHCG_POINTER_HOST);
 
-    pdhcg_device_primal_bb_final(state->current_primal_solution,
-                                 state->pdhg_primal_solution,
-                                 state->reflected_primal_solution,
-                                 state->num_variables);
+    pdhcg_device_compute_primal_reflection(state->current_primal_solution,
+                                           state->pdhg_primal_solution,
+                                           state->reflected_primal_solution,
+                                           state->num_variables);
     state->inner_solver->total_count += inner_solver_iter;
 }
 
-static void linearized_quadratic_primal_update(pdhg_solver_state_t *state, double step_size)
+static void linearized_quadratic_primal_update(pdhg_solver_state_t *state, double alpha)
 {
-    double inv_step_size = 1.0 / step_size;
     /* S = L I - H cancels the quadratic prox Hessian, leaving one projected gradient step. */
-    double linearization_norm = safeguarded_spectral_estimate(state->quadratic_objective_term->norm);
-    double alpha = 1.0 / (linearization_norm + inv_step_size);
     update_obj_product(state, state->current_primal_solution);
     bool store_candidate = state->is_this_major_iteration || state->has_variable_cones;
     if (store_candidate)
@@ -590,6 +603,7 @@ static void linearized_quadratic_primal_update(pdhg_solver_state_t *state, doubl
         pdhcg_device_primal_gradient_descent_kernel_major(state->dual_product,
                                                           state->current_primal_solution,
                                                           state->reflected_primal_solution,
+                                                          state->cones.coordinate_type,
                                                           state->pdhg_primal_solution,
                                                           state->objective_vector,
                                                           state->quadratic_objective_term->primal_obj_product,
@@ -610,22 +624,11 @@ static void linearized_quadratic_primal_update(pdhg_solver_state_t *state, doubl
                                              alpha,
                                              state->num_variables);
     }
-
-    if (state->has_variable_cones)
-    {
-        project_cone_runtime(state, &state->cones, state->pdhg_primal_solution, state->cones.projection_workspace);
-        recompute_cone_reflection(state);
-    }
 }
 
 void pdhg_update(pdhg_solver_state_t *state)
 {
-    double primal_step_size = state->step_size / state->primal_weight;
-    if (state->quadratic_objective_term->nonconvexity < 0)
-    {
-        primal_step_size = fmax(primal_step_size, -1.01 * fmin(0.0, state->quadratic_objective_term->nonconvexity));
-        primal_step_size /= 100;
-    }
+    double primal_step_size = compute_primal_step_size(state);
     double dual_step_size = state->step_size * state->primal_weight;
 
     pdhcg_spmv_execute(state->sparse_handle,
@@ -647,28 +650,24 @@ void pdhg_update(pdhg_solver_state_t *state)
             primal_BB_step_size_update(state, primal_step_size);
             break;
         case INNER_SOLVER_DIRECT:
-        {
             if (state->quadratic_objective_term->quad_obj_type == PDHCG_NON_Q)
-            {
                 lp_primal_update(state, primal_step_size);
-                if (state->has_variable_cones)
-                {
-                    project_cone_runtime(
-                        state, &state->cones, state->pdhg_primal_solution, state->cones.projection_workspace);
-                    recompute_cone_reflection(state);
-                }
-            }
             else
-            {
                 diag_q_primal_update(state, primal_step_size);
-                if (state->has_variable_cones)
-                    project_cone_runtime_diag_q(state, &state->cones, primal_step_size);
-            }
             break;
-        }
         default:
             fprintf(stderr, "Error: Unknown primal subproblem solver mode.\n");
             exit(EXIT_FAILURE);
+    }
+
+    if (state->has_variable_cones && state->inner_solver->mode != INNER_SOLVER_INNER_LOOP)
+    {
+        if (state->inner_solver->mode == INNER_SOLVER_DIRECT &&
+            state->quadratic_objective_term->quad_obj_type == PDHCG_DIAG_Q)
+            project_cone_runtime_diag_q(state, &state->cones, state->reflected_primal_solution, NULL);
+        else
+            project_cone_runtime(state, &state->cones, state->pdhg_primal_solution,
+                                 state->reflected_primal_solution, state->cones.projection_workspace, NULL);
     }
 
     pdhcg_spmv_execute(state->sparse_handle,
@@ -724,7 +723,7 @@ void pdhg_update(pdhg_solver_state_t *state)
                                                 projection_point,
                                                 state->num_constraints,
                                                 dual_step_size);
-    project_cone_runtime(state, &state->affine_cones, projection_point, state->affine_cones.projection_workspace);
+    project_cone_runtime(state, &state->affine_cones, projection_point, NULL, state->affine_cones.projection_workspace, NULL);
     pdhcg_device_finish_constraint_dual_update(state->current_dual_solution,
                                                state->primal_product,
                                                state->affine_cone_offset,
@@ -915,8 +914,7 @@ void sync_step_sizes_to_device(pdhg_solver_state_t *state)
     if (!state->d_primal_step_size)
         return;
 
-    double primal_step = 1.0 / (safeguarded_spectral_estimate(state->quadratic_objective_term->norm) +
-                                state->primal_weight / state->step_size);
+    double primal_step = compute_primal_step_size(state);
     double dual_step = state->step_size * state->primal_weight;
     DEVICE_CHECK(pdhcg_device_copy(
         state->d_primal_step_size, &primal_step, sizeof(double), PDHCG_COPY_HOST_TO_DEVICE));
@@ -1098,7 +1096,7 @@ void compute_residual(pdhg_solver_state_t *state, norm_type_t optimality_norm)
     if (state->affine_cones.num_blocks > 0 || state->affine_cones.split)
     {
         project_cone_runtime(
-            state, &state->affine_cones, state->primal_residual, state->affine_cones.residual_workspace);
+            state, &state->affine_cones, state->primal_residual, NULL, state->affine_cones.residual_workspace, NULL);
     }
     compute_affine_cone_residuals(state, optimality_norm, &affine_dual_membership_norm, &affine_complementarity_norm);
     if (optimality_norm == NORM_TYPE_L_INF)

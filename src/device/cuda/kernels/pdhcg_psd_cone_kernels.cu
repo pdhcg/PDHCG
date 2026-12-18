@@ -72,8 +72,8 @@ __global__ static void gather_svec_matrices_kernel(double *matrices,
                                                    int packed_length,
                                                    int count)
 {
-    int matrix = blockIdx.x;
-    if (matrix >= count)
+    unsigned int matrix = blockIdx.x * blockDim.y + threadIdx.y;
+    if (matrix >= (unsigned int)count)
         return;
 
     const double inv_sqrt_two = 0.70710678118654752440;
@@ -92,6 +92,8 @@ __global__ static void gather_svec_matrices_kernel(double *matrices,
 }
 
 __global__ static void scatter_positive_eigenspace_kernel(double *vector,
+                                                          double *reflected_primal,
+                                                          const double *current_primal,
                                                           const double *eigenvectors,
                                                           const double *eigenvalues,
                                                           const int *info,
@@ -132,17 +134,10 @@ __global__ static void scatter_positive_eigenspace_kernel(double *vector,
         {
             value = NAN;
         }
-        vector[vector_offset + slot] = value;
-    }
-}
-
-__global__ static void project_psd_scalars_kernel(double *vector, const int *start_idx, int count)
-{
-    int block = blockIdx.x * blockDim.x + threadIdx.x;
-    if (block < count)
-    {
-        int index = start_idx[block];
-        vector[index] = fmax(vector[index], 0.0);
+        int index = vector_offset + slot;
+        vector[index] = value;
+        if (reflected_primal)
+            reflected_primal[index] = 2.0 * value - current_primal[index];
     }
 }
 
@@ -181,24 +176,6 @@ __global__ static void finish_psd_dual_residual_kernel(double *dual_residual,
         int index = start + slot;
         double residual = objective_vector[index] - dual_product[index];
         dual_residual[index] = (residual - dual_residual[index]) * variable_rescaling[index];
-    }
-}
-
-__global__ static void recompute_psd_reflection_kernel(double *reflected_primal,
-                                                       const double *pdhg_primal,
-                                                       const double *current_primal,
-                                                       const int *start_idx,
-                                                       int packed_length,
-                                                       int count)
-{
-    int block = blockIdx.x;
-    if (block >= count)
-        return;
-    int start = start_idx[block];
-    for (int slot = threadIdx.x; slot < packed_length; slot += blockDim.x)
-    {
-        int index = start + slot;
-        reflected_primal[index] = 2.0 * pdhg_primal[index] - current_primal[index];
     }
 }
 
@@ -275,9 +252,6 @@ static void initialize_bucket(psd_projection_runtime_t *runtime,
     size_t block_bytes = (size_t)count * sizeof(int);
     ALLOC_AND_COPY(bucket->start_idx, start_idx, block_bytes);
     ALLOC_AND_COPY(bucket->block_idx, block_idx, block_bytes);
-
-    if (matrix_order == 1)
-        return;
 
     int *packed_row = (int *)safe_malloc((size_t)bucket->packed_length * sizeof(int));
     int *packed_col = (int *)safe_malloc((size_t)bucket->packed_length * sizeof(int));
@@ -413,17 +387,24 @@ void free_psd_projection_runtime(psd_projection_runtime_t *runtime)
     free(runtime);
 }
 
-static void project_psd_bucket(psd_projection_runtime_t *runtime, psd_order_bucket_t *bucket, double *vector)
+static void project_psd_bucket(psd_projection_runtime_t *runtime,
+                               psd_order_bucket_t *bucket,
+                               double *vector,
+                               double *reflected_primal,
+                               const double *current_primal,
+                               cudaStream_t stream)
 {
     int threads = THREADS_PER_BLOCK;
-    if (bucket->matrix_order == 1)
-    {
-        int blocks = (bucket->count + threads - 1) / threads;
-        project_psd_scalars_kernel<<<blocks, threads>>>(vector, bucket->start_idx, bucket->count);
-        return;
-    }
 
-    gather_svec_matrices_kernel<<<bucket->count, threads>>>(bucket->matrices,
+    dim3 gather_block(threads, 1);
+    if (bucket->packed_length <= 64 && bucket->count >= 1024)
+    {
+        /* Pack several small matrices per block without reducing parallelism for small batches. */
+        gather_block.x = bucket->packed_length <= 32 ? 32 : 64;
+        gather_block.y = threads / gather_block.x;
+    }
+    int gather_blocks = (bucket->count - 1) / gather_block.y + 1;
+    gather_svec_matrices_kernel<<<gather_blocks, gather_block, 0, stream>>>(bucket->matrices,
                                                             vector,
                                                             bucket->start_idx,
                                                             bucket->packed_row,
@@ -463,7 +444,9 @@ static void project_psd_bucket(psd_projection_runtime_t *runtime, psd_order_buck
                                             bucket->info + matrix));
         }
     }
-    scatter_positive_eigenspace_kernel<<<bucket->count, threads>>>(vector,
+    scatter_positive_eigenspace_kernel<<<bucket->count, threads, 0, stream>>>(vector,
+                                                                   reflected_primal,
+                                                                   current_primal,
                                                                    bucket->matrices,
                                                                    bucket->eigenvalues,
                                                                    bucket->info,
@@ -475,12 +458,24 @@ static void project_psd_bucket(psd_projection_runtime_t *runtime, psd_order_buck
                                                                    bucket->count);
 }
 
-void project_psd_cones(psd_projection_runtime_t *runtime, double *vector)
+void project_psd_cones(psd_projection_runtime_t *runtime,
+                       double *vector,
+                       double *reflected_primal,
+                       const double *current_primal,
+                       void *stream)
 {
     if (!runtime)
         return;
+    cudaStream_t previous_stream = NULL;
+    CUSOLVER_CHECK(cusolverDnGetStream(runtime->solver_handle, &previous_stream));
+    bool change_stream = previous_stream != (cudaStream_t)stream;
+    if (change_stream)
+        CUSOLVER_CHECK(cusolverDnSetStream(runtime->solver_handle, (cudaStream_t)stream));
     for (int bucket = 0; bucket < runtime->num_buckets; ++bucket)
-        project_psd_bucket(runtime, &runtime->buckets[bucket], vector);
+        project_psd_bucket(runtime, &runtime->buckets[bucket], vector, reflected_primal, current_primal,
+                           (cudaStream_t)stream);
+    if (change_stream)
+        CUSOLVER_CHECK(cusolverDnSetStream(runtime->solver_handle, previous_stream));
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -498,7 +493,7 @@ void compute_psd_cone_dual_residual(psd_projection_runtime_t *runtime,
         prepare_psd_dual_residual_kernel<<<bucket->count, THREADS_PER_BLOCK>>>(
             dual_residual, objective_vector, dual_product, bucket->start_idx, bucket->packed_length, bucket->count);
     }
-    project_psd_cones(runtime, dual_residual);
+    project_psd_cones(runtime, dual_residual, NULL, NULL, NULL);
     for (int bucket_idx = 0; bucket_idx < runtime->num_buckets; ++bucket_idx)
     {
         psd_order_bucket_t *bucket = &runtime->buckets[bucket_idx];
@@ -509,22 +504,6 @@ void compute_psd_cone_dual_residual(psd_projection_runtime_t *runtime,
                                                                               bucket->start_idx,
                                                                               bucket->packed_length,
                                                                               bucket->count);
-    }
-    CUDA_CHECK(cudaGetLastError());
-}
-
-void recompute_psd_cone_reflection(psd_projection_runtime_t *runtime,
-                                   double *reflected_primal,
-                                   const double *pdhg_primal,
-                                   const double *current_primal)
-{
-    if (!runtime)
-        return;
-    for (int bucket_idx = 0; bucket_idx < runtime->num_buckets; ++bucket_idx)
-    {
-        psd_order_bucket_t *bucket = &runtime->buckets[bucket_idx];
-        recompute_psd_reflection_kernel<<<bucket->count, THREADS_PER_BLOCK>>>(
-            reflected_primal, pdhg_primal, current_primal, bucket->start_idx, bucket->packed_length, bucket->count);
     }
     CUDA_CHECK(cudaGetLastError());
 }

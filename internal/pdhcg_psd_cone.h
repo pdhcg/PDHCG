@@ -28,16 +28,16 @@ extern "C"
                                                             int complementarity_offset);
     void free_psd_projection_runtime(psd_projection_runtime_t *runtime);
 
-    void project_psd_cones(psd_projection_runtime_t *runtime, double *vector);
+    void project_psd_cones(psd_projection_runtime_t *runtime,
+                           double *vector,
+                           double *reflected_primal,
+                           const double *current_primal,
+                           void *stream);
     void compute_psd_cone_dual_residual(psd_projection_runtime_t *runtime,
                                         double *dual_residual,
                                         const double *objective_vector,
                                         const double *dual_product,
                                         const double *variable_rescaling);
-    void recompute_psd_cone_reflection(psd_projection_runtime_t *runtime,
-                                       double *reflected_primal,
-                                       const double *pdhg_primal,
-                                       const double *current_primal);
     void set_psd_cone_dual_slack(psd_projection_runtime_t *runtime,
                                  double *dual_slack,
                                  const double *objective_vector,

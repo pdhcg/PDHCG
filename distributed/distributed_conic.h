@@ -25,13 +25,11 @@ extern "C"
 
     void initialize_split_cones(pdhg_solver_state_t *state);
     /* Fill the local entries of a host mask using whole-cone fixed metadata. */
-    void initialize_split_cone_infeasibility_type(const pdhg_solver_state_t *state, unsigned char *host_type);
+    void initialize_split_cone_coordinate_type(const pdhg_solver_state_t *state, unsigned char *host_type);
     void free_split_cones(pdhg_solver_state_t *state);
-    void project_split_cones(pdhg_solver_state_t *state, cone_runtime_t *runtime, double *vector);
-    void recompute_split_cone_reflected(pdhg_solver_state_t *state,
-                                        double *reflected_primal,
-                                        const double *pdhg_primal,
-                                        const double *current_primal);
+    void project_split_cones(pdhg_solver_state_t *state, cone_runtime_t *runtime, double *vector,
+                         double *reflected_primal);
+
     void compute_split_cone_dual_residual(pdhg_solver_state_t *state, const double *effective_objective);
     double get_split_cone_complementarity_norm(pdhg_solver_state_t *state, norm_type_t norm);
     void prepare_split_affine_cone_residuals(pdhg_solver_state_t *state,

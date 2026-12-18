@@ -45,34 +45,6 @@ extern "C"
                                                     int num_cones,
                                                     int blocks_per_cone);
 
-    __global__ void recompute_reflected_at_cone_kernel(double *reflected_primal,
-                                                       const double *pdhg_primal,
-                                                       const double *current_primal,
-                                                       const int *start_idx,
-                                                       const int *v_dim,
-                                                       int num_blocks);
-
-    __global__ void recompute_reflected_at_cone_warp_kernel(double *reflected_primal,
-                                                            const double *pdhg_primal,
-                                                            const double *current_primal,
-                                                            const int *start_idx,
-                                                            const int *v_dim,
-                                                            int num_cones);
-
-    __global__ void recompute_reflected_at_cone_block_kernel(double *reflected_primal,
-                                                             const double *pdhg_primal,
-                                                             const double *current_primal,
-                                                             const int *start_idx,
-                                                             const int *v_dim,
-                                                             int num_cones);
-
-    __global__ void recompute_reflected_at_cone_grid_kernel(double *reflected_primal,
-                                                            const double *pdhg_primal,
-                                                            const double *current_primal,
-                                                            const int *start_idx,
-                                                            const int *v_dim,
-                                                            int num_cones,
-                                                            int blocks_per_cone);
 
 #ifdef __cplusplus
 }

@@ -21,7 +21,7 @@ void initialize_split_cones(pdhg_solver_state_t *state)
     (void)state;
 }
 
-void initialize_split_cone_infeasibility_type(const pdhg_solver_state_t *state, unsigned char *host_type)
+void initialize_split_cone_coordinate_type(const pdhg_solver_state_t *state, unsigned char *host_type)
 {
     (void)state;
     (void)host_type;
@@ -32,22 +32,13 @@ void free_split_cones(pdhg_solver_state_t *state)
     (void)state;
 }
 
-void project_split_cones(pdhg_solver_state_t *state, cone_runtime_t *runtime, double *vector)
+void project_split_cones(pdhg_solver_state_t *state, cone_runtime_t *runtime, double *vector,
+                         double *reflected_primal)
 {
     (void)state;
     (void)runtime;
     (void)vector;
-}
-
-void recompute_split_cone_reflected(pdhg_solver_state_t *state,
-                                    double *reflected_primal,
-                                    const double *pdhg_primal,
-                                    const double *current_primal)
-{
-    (void)state;
     (void)reflected_primal;
-    (void)pdhg_primal;
-    (void)current_primal;
 }
 
 void compute_split_cone_dual_residual(pdhg_solver_state_t *state, const double *effective_objective)

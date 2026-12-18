@@ -230,14 +230,78 @@ static int run_test_exp_cone(void)
     return ok;
 }
 
+/* GitHub issue #20: an inexact exp-cone projection made the dual ray for the
+   constant middle row look like a primal infeasibility certificate. */
+static int run_test_exp_affine_constant_row(void)
+{
+    printf("\n[Test 4] Affine exp cone with a constant row: min t+u s.t. u>=1, (u,1,t) in K_exp\n");
+
+    int a_rows[] = {0, 1}, a_cols[] = {1};
+    double a_vals[] = {1.0}, con_lb[] = {1.0}, con_ub[] = {INFINITY};
+    double var_lb[] = {0.0, 0.0}, var_ub[] = {INFINITY, INFINITY}, c[] = {1.0, 1.0};
+    int f_rows[] = {0, 1, 1, 2}, f_cols[] = {1, 0};
+    double f_vals[] = {1.0, 1.0}, offset[] = {0.0, 1.0, 0.0};
+    matrix_desc_t A = {0}, F = {0};
+    A.m = 1;
+    A.n = 2;
+    A.fmt = matrix_csr;
+    A.data.csr.nnz = 1;
+    A.data.csr.row_ptr = a_rows;
+    A.data.csr.col_ind = a_cols;
+    A.data.csr.vals = a_vals;
+    F.m = 3;
+    F.n = 2;
+    F.fmt = matrix_csr;
+    F.data.csr.nnz = 2;
+    F.data.csr.row_ptr = f_rows;
+    F.data.csr.col_ind = f_cols;
+    F.data.csr.vals = f_vals;
+    cone_spec_t cone = {.type = CONE_EXPONENTIAL, .start_idx = 0, .v_dim = 1};
+    qp_problem_t *prob =
+        create_qp_problem(c, NULL, NULL, NULL, &A, con_lb, con_ub, var_lb, var_ub, NULL, 0, NULL, &F, offset, 1, &cone);
+    if (!prob)
+    {
+        printf("  FAIL: create_qp_problem returned NULL\n");
+        return 0;
+    }
+
+    pdhg_parameters_t params;
+    set_default_parameters(&params);
+    params.verbose = 0;
+    pdhcg_result_t *res = solve_qp_problem(prob, &params);
+    if (!res)
+    {
+        printf("  FAIL: solve_qp_problem returned NULL\n");
+        qp_problem_free(prob);
+        return 0;
+    }
+
+    double t = res->primal_solution[0], u = res->primal_solution[1], expected = exp(1.0) + 1.0;
+    printf("  status=%d  t=%.6f u=%.6f objective=%.6f  (expected t=e, u=1, objective=%.6f)\n",
+           res->termination_reason,
+           t,
+           u,
+           res->primal_objective_value,
+           expected);
+    int ok = res->termination_reason == TERMINATION_REASON_OPTIMAL && approx_eq(t, exp(1.0), 1e-3) &&
+        approx_eq(u, 1.0, 1e-3) && approx_eq(res->primal_objective_value, expected, 1e-3);
+    printf("  %s\n", ok ? "PASS" : "FAIL");
+
+    pdhcg_result_free(res);
+    qp_problem_free(prob);
+    return ok;
+}
+
 int main(void)
 {
     int p1 = run_test_standard_soc();
     int p2 = run_test_rotated_soc();
     int p3 = run_test_exp_cone();
+    int p4 = run_test_exp_affine_constant_row();
     printf("\n=== Summary ===\n");
     printf("Test 1 (Standard SOC): %s\n", p1 ? "PASS" : "FAIL");
     printf("Test 2 (Rotated SOC):  %s\n", p2 ? "PASS" : "FAIL");
     printf("Test 3 (Exp cone):     %s\n", p3 ? "PASS" : "FAIL");
-    return (p1 && p2 && p3) ? 0 : 1;
+    printf("Test 4 (Exp affine):   %s\n", p4 ? "PASS" : "FAIL");
+    return (p1 && p2 && p3 && p4) ? 0 : 1;
 }

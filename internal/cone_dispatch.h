@@ -23,13 +23,21 @@ extern "C"
 {
 #endif
 
-    void project_cone_runtime(pdhg_solver_state_t *state, cone_runtime_t *runtime, double *vector, double *workspace);
+    /* NULL reflection requests projection only; NULL stream selects the default stream. */
+    void project_cone_runtime(pdhg_solver_state_t *state,
+                              cone_runtime_t *runtime,
+                              double *vector,
+                              double *reflected_primal,
+                              double *workspace,
+                              void *stream);
 
-    void project_cone_runtime_diag_q(pdhg_solver_state_t *state, cone_runtime_t *runtime, double primal_step_size);
+    /* NULL defers reflection to the fused reflection/Halpern update. */
+    void project_cone_runtime_diag_q(pdhg_solver_state_t *state,
+                                     cone_runtime_t *runtime,
+                                     double *reflected_primal,
+                                     void *stream);
 
     void compute_cone_dual_residual(pdhg_solver_state_t *state, const double *effective_objective);
-
-    void recompute_cone_reflection(pdhg_solver_state_t *state);
 
     void set_cone_dual_slack(pdhg_solver_state_t *state, const double *effective_objective);
 

@@ -65,21 +65,18 @@ psd_projection_runtime_t *create_psd_projection_runtime(const int *start, const 
         block->start = start[k];
         block->order = n;
         block->length = (int)((int64_t)n * (n + 1) / 2);
-        if (n > 1)
+        block->matrix = safe_calloc((size_t)n * n, sizeof(double));
+        block->eigenvalues = safe_calloc((size_t)n, sizeof(double));
+        double query = 0;
+        int lwork = -1, info = 0;
+        symmetric_eigensolve(n, block->matrix, block->eigenvalues, &query, lwork, &info);
+        if (info || !isfinite(query) || query < 1 || query > INT32_MAX)
         {
-            block->matrix = safe_calloc((size_t)n * n, sizeof(double));
-            block->eigenvalues = safe_calloc((size_t)n, sizeof(double));
-            double query = 0;
-            int lwork = -1, info = 0;
-            symmetric_eigensolve(n, block->matrix, block->eigenvalues, &query, lwork, &info);
-            if (info || !isfinite(query) || query < 1 || query > INT32_MAX)
-            {
-                fprintf(stderr, "CPU PSD workspace query failed (info=%d)\n", info);
-                abort();
-            }
-            block->lwork = (int)query;
-            block->work = safe_malloc((size_t)block->lwork * sizeof(double));
+            fprintf(stderr, "CPU PSD workspace query failed (info=%d)\n", info);
+            abort();
         }
+        block->lwork = (int)query;
+        block->work = safe_malloc((size_t)block->lwork * sizeof(double));
     }
     return runtime;
 }
@@ -96,8 +93,13 @@ void free_psd_projection_runtime(psd_projection_runtime_t *runtime)
     free(runtime->blocks);
     free(runtime);
 }
-void project_psd_cones(psd_projection_runtime_t *runtime, double *vector)
+void project_psd_cones(psd_projection_runtime_t *runtime,
+                       double *vector,
+                       double *reflected_primal,
+                       const double *current_primal,
+                       void *stream)
 {
+    (void)stream;
     if (!runtime)
         return;
     int count = runtime->count;
@@ -106,11 +108,6 @@ void project_psd_cones(psd_projection_runtime_t *runtime, double *vector)
     {
         cpu_psd_block_t *b = &runtime->blocks[k];
         int n = b->order;
-        if (n == 1)
-        {
-            vector[b->start] = fmax(vector[b->start], 0.0);
-            continue;
-        }
         int slot = 0;
         bool finite = true;
         for (int col = 0; col < n; ++col)
@@ -137,7 +134,10 @@ void project_psd_cones(psd_projection_runtime_t *runtime, double *vector)
                     value = NAN;
                 if (row != col)
                     value *= 1.41421356237309504880;
-                vector[b->start + slot++] = value;
+                int index = b->start + slot++;
+                vector[index] = value;
+                if (reflected_primal)
+                    reflected_primal[index] = 2.0 * value - current_primal[index];
             }
     }
 }
@@ -155,26 +155,12 @@ void compute_psd_cone_dual_residual(psd_projection_runtime_t *runtime,
         for (int i = b->start; i < b->start + b->length; ++i)
             residual[i] = objective[i] - dual[i];
     }
-    project_psd_cones(runtime, residual);
+    project_psd_cones(runtime, residual, NULL, NULL, NULL);
     for (int k = 0; k < runtime->count; ++k)
     {
         const cpu_psd_block_t *b = &runtime->blocks[k];
         for (int i = b->start; i < b->start + b->length; ++i)
             residual[i] = (objective[i] - dual[i] - residual[i]) * rescaling[i];
-    }
-}
-void recompute_psd_cone_reflection(psd_projection_runtime_t *runtime,
-                                   double *ref,
-                                   const double *primal,
-                                   const double *current)
-{
-    if (!runtime)
-        return;
-    for (int k = 0; k < runtime->count; ++k)
-    {
-        const cpu_psd_block_t *b = &runtime->blocks[k];
-        for (int i = b->start; i < b->start + b->length; ++i)
-            ref[i] = 2 * primal[i] - current[i];
     }
 }
 void set_psd_cone_dual_slack(psd_projection_runtime_t *runtime,

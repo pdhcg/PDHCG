@@ -24,6 +24,68 @@ limitations under the License.
 #include <float.h>
 #include <math.h>
 
+__device__ static inline double exp_cone_root(double rho, const double *input, const double *scaling,
+                                   double *derivative, double *projection)
+{
+    /* Project onto the ray (d1*rho, d2, d3*exp(rho)), rescaled to avoid
+       exponential overflow. The ray coefficient is well-defined at rho = 0. */
+    double e = exp(-fabs(rho));
+    double v[3], first[3], second[3];
+    if (rho >= 0.0)
+    {
+        v[0] = scaling[0] * rho * e;
+        v[1] = scaling[1] * e;
+        v[2] = scaling[2];
+        first[0] = scaling[0] * (1.0 - rho) * e;
+        first[1] = -v[1];
+        first[2] = 0.0;
+        second[0] = scaling[0] * (rho - 2.0) * e;
+        second[1] = v[1];
+        second[2] = 0.0;
+    }
+    else
+    {
+        v[0] = scaling[0] * rho;
+        v[1] = scaling[1];
+        v[2] = scaling[2] * e;
+        first[0] = scaling[0];
+        first[1] = 0.0;
+        first[2] = v[2];
+        second[0] = second[1] = 0.0;
+        second[2] = v[2];
+    }
+    double scale = fmax(fabs(v[0]), fmax(v[1], v[2]));
+    double dot = 0.0, norm2 = 0.0;
+    for (int i = 0; i < 3; ++i)
+    {
+        v[i] /= scale;
+        first[i] /= scale;
+        second[i] /= scale;
+        dot = fma(input[i], v[i], dot);
+        norm2 = fma(v[i], v[i], norm2);
+    }
+    double coefficient = dot / norm2;
+    if (coefficient < 0.0)
+        coefficient = 0.0;
+    for (int i = 0; i < 3; ++i)
+        projection[i] = coefficient * v[i];
+    /* Pairwise expansion of N' D - N <v,v'> avoids cancellation of the
+       diagonal terms when the coordinate weights differ greatly. */
+    double residual = 0.0;
+    *derivative = 0.0;
+    for (int i = 0; i < 2; ++i)
+        for (int j = i + 1; j < 3; ++j)
+        {
+            double a = fma(input[i], v[j], -input[j] * v[i]);
+            double b = fma(first[i], v[j], -first[j] * v[i]);
+            double da = fma(input[i], first[j], -input[j] * first[i]);
+            double db = fma(second[i], v[j], -second[j] * v[i]);
+            residual = fma(a, b, residual);
+            *derivative = fma(da, b, fma(a, db, *derivative));
+        }
+    return residual;
+}
+
 __device__ static inline void project_exp_cone_point(
     double r1, double r2, double r3, double d1, double d2, double d3, double *xo, double *yo, double *zo)
 {
@@ -52,12 +114,19 @@ __device__ static inline void project_exp_cone_point(
     if (r1 > 0.0)
     {
         double ratio = (d2 * r2) / (d1 * r1);
-        if (ratio < 700.0 && d1 * r1 * exp(ratio) + E_CONST * d3 * r3 <= 0.0)
+        if (ratio < 700.0)
         {
-            *xo = 0.0;
-            *yo = 0.0;
-            *zo = 0.0;
-            return;
+            double lhs = d1 * r1 * exp(ratio);
+            double rhs = E_CONST * d3 * r3;
+            /* Allow roundoff at the polar boundary before entering Newton. */
+            double tolerance = 8.0 * DBL_EPSILON * fmax(fabs(lhs), fabs(rhs));
+            if (isfinite(lhs) && isfinite(rhs) && lhs + rhs <= tolerance)
+            {
+                *xo = 0.0;
+                *yo = 0.0;
+                *zo = 0.0;
+                return;
+            }
         }
     }
     else if (r1 == 0.0 && r2 <= 0.0 && r3 <= 0.0)
@@ -76,59 +145,107 @@ __device__ static inline void project_exp_cone_point(
         return;
     }
 
-    double alpha = (d3 / d1) * (d3 / d1);
-    double beta = (d3 / d2) * (d3 / d2);
-    double rho = 0.0;
-    bool diverged = false;
-    for (int it = 0; it < 100; ++it)
+    double scale = fmax(fabs(r1), fmax(fabs(r2), fabs(r3)));
+    double dmax = fmax(d1, fmax(d2, d3));
+    const double input[] = {r1 / scale, r2 / scale, r3 / scale};
+    const double scaling[] = {d1 / dmax, d2 / dmax, d3 / dmax};
+    if (!(scaling[0] > 0.0 && scaling[1] > 0.0 && scaling[2] > 0.0))
     {
-        if (rho >= 299.0 || rho <= -299.0)
-        {
-            diverged = true;
-            break;
-        }
-        double e_rho = exp(rho);
-        double e_2rho = e_rho * e_rho;
-        double one_m_rho = 1.0 - rho;
-
-        double a_term = alpha - beta * rho * one_m_rho;
-        double b_term = beta * rr1 * one_m_rho - alpha * rr2;
-        double f = rr1 - rr2 * rho + rr3 * e_rho * a_term + e_2rho * b_term;
-
-        double da_drho = -beta * (1.0 - 2.0 * rho);
-        double db_drho = -beta * rr1;
-        double df = -rr2 + rr3 * e_rho * (a_term + da_drho) + e_2rho * (2.0 * b_term + db_drho);
-
-        if (fabs(df) < 1e-300)
-            break;
-        double step = f / df;
-        if (step > 10.0)
-            step = 10.0;
-        if (step < -10.0)
-            step = -10.0;
-        rho -= step;
-        if (fabs(step) < 1e-13 * (1.0 + fabs(rho)))
-            break;
-    }
-
-    double e_rho = exp(rho);
-    double denom = rho + alpha * e_rho * e_rho;
-    double u2 = (rr1 + alpha * rr3 * e_rho) / denom;
-
-    if (diverged || !isfinite(u2) || u2 <= 0.0)
-    {
-        *xo = (r1 < 0.0) ? r1 : 0.0;
-        *yo = 0.0;
-        *zo = (r3 > 0.0) ? r3 : 0.0;
+        *xo = *yo = *zo = NAN;
         return;
     }
+    /* Start in the component with a positive ray coefficient and outward
+       normal. For r2 <= 0, the stationary point lies to the right of 1-d2*r2/(d1*r1). */
+    double rho = 0.0;
+    if (r1 > 0.0 && r3 < 0.0)
+        rho = log(d1) + log(r1) - log(d3) - log(-r3);
+    else if (r2 > 0.0)
+    {
+        if (r1 < 0.0)
+            rho = (r1 / r2) * (d2 / d1);
+        if (r3 < 0.0)
+        {
+            double bound = log(d2) + log(r2) - log(d3) - log(-r3) - 1.0;
+            if (rho > bound)
+                rho = bound;
+        }
+        else if (r3 > 0.0)
+        {
+            double bound = log(r3) + log(d2) - log(r2) - log(d3);
+            if (rho < bound)
+                rho = bound;
+        }
+    }
+    else
+        rho = 1.0 - (d2 / d1) * (r2 / r1);
+    if (rho < -DBL_MAX)
+        rho = -DBL_MAX;
+    else if (rho > DBL_MAX)
+        rho = DBL_MAX;
 
-    double u1 = rho * u2;
-    double u3 = u2 * e_rho;
-
-    *xo = d1 * u1;
-    *yo = d2 * u2;
-    *zo = d3 * u3;
+    double derivative, projection[3];
+    double f = exp_cone_root(rho, input, scaling, &derivative, projection);
+    if (!isfinite(f))
+    {
+        *xo = *yo = *zo = NAN;
+        return;
+    }
+    /* F is positive to the left of the physical root and negative to its
+       right. Leaving the positive-coefficient/outward-normal component also brackets it. */
+    double lo = rho, hi = rho;
+    double direction = f > 0.0 ? 1.0 : -1.0;
+    double step = direction * fmax(1.0, 0.125 * fabs(rho));
+    for (int iteration = 0; iteration < 1024 && f != 0.0; ++iteration)
+    {
+        double next = fmax(-DBL_MAX, fmin(rho + step, DBL_MAX));
+        if (next == rho)
+            break;
+        double trial[3], df;
+        double value = exp_cone_root(next, input, scaling, &df, trial);
+        if (!(trial[1] > 0.0) || (r2 > 0.0 && trial[2] < input[2]) || direction * value <= 0.0)
+        {
+            lo = fmin(rho, next);
+            hi = fmax(rho, next);
+            break;
+        }
+        rho = next;
+        f = value;
+        step *= 2.0;
+    }
+    if (!(lo < hi) && f != 0.0)
+    {
+        /* Unrepresentable data must not turn a failed root search into a projection. */
+        *xo = *yo = *zo = NAN;
+        return;
+    }
+    if (lo < hi)
+    {
+        rho = 0.5 * lo + 0.5 * hi;
+        /* Limit Newton to 16 attempts; bisection guarantees the remaining progress. */
+        for (int iteration = 0; iteration < 80; ++iteration)
+        {
+            f = exp_cone_root(rho, input, scaling, &derivative, projection);
+            if (!(projection[1] > 0.0) || (r2 > 0.0 && projection[2] < input[2]))
+                f = direction > 0.0 ? -INFINITY : INFINITY;
+            if (f == 0.0)
+                break;
+            if (f > 0.0)
+                lo = rho;
+            else
+                hi = rho;
+            double next = rho - f / derivative;
+            if (isfinite(f) && isfinite(derivative) && derivative < 0.0 && next == rho)
+                break;
+            double midpoint = 0.5 * lo + 0.5 * hi;
+            if (midpoint == lo || midpoint == hi || iteration == 79)
+                break;
+            rho = iteration < 16 && derivative < 0.0 && isfinite(next) && next > lo && next < hi
+                ? next : midpoint;
+        }
+    }
+    *xo = scale * projection[0];
+    *yo = scale * projection[1];
+    *zo = scale * projection[2];
 }
 
 /* y-fixed cross-section of D K_exp: weighted 1D Newton-bisection on u = exp((rz/d_r)/y_eff). */
@@ -202,7 +319,13 @@ __device__ static inline void project_2d_exp_persp(
     for (int it = 0; it < 80; ++it)
     {
         double lu = log(u);
-        double f = a * u * u - b * u + c * lu - e;
+        double quadratic = a * u * u;
+        double linear = b * u;
+        double logarithmic = c * lu;
+        double f = quadratic - linear + logarithmic - e;
+        double residual_scale = fmax(fabs(quadratic), fmax(fabs(linear), fmax(fabs(logarithmic), fabs(e))));
+        if (isfinite(f) && fabs(f) <= 16.0 * DBL_EPSILON * residual_scale)
+            break;
         double df = 2.0 * a * u - b + c / u;
         if (f > 0.0)
             u_hi = u;
@@ -212,6 +335,8 @@ __device__ static inline void project_2d_exp_persp(
         if (df > 1e-300 && isfinite(df) && isfinite(f))
         {
             u_new = u - f / df;
+            if (u_new == u)
+                break;
             if (!isfinite(u_new) || u_new <= u_lo || u_new >= u_hi)
                 u_new = exp(0.5 * (log(u_lo) + log(u_hi)));
         }
@@ -219,11 +344,8 @@ __device__ static inline void project_2d_exp_persp(
         {
             u_new = exp(0.5 * (log(u_lo) + log(u_hi)));
         }
-        if (fabs(u_new - u) < 1e-14 * (1.0 + fabs(u_new)))
-        {
-            u = u_new;
+        if (u_new <= u_lo || u_new >= u_hi)
             break;
-        }
         u = u_new;
     }
     *warm_start = u;
@@ -335,7 +457,9 @@ __device__ static inline void project_exp_cone_section(double *point,
             double hi = center;
             for (int iteration = 0; iteration < 100; ++iteration)
             {
-                double mid = 0.5 * (lo + hi);
+                double mid = 0.5 * lo + 0.5 * hi;
+                if (mid == lo || mid == hi)
+                    break;
                 if (exp_xz_log_violation(mid, input_x, input_z) > 0.0)
                     lo = mid;
                 else
@@ -349,7 +473,9 @@ __device__ static inline void project_exp_cone_section(double *point,
                 hi *= 2.0;
             for (int iteration = 0; iteration < 100; ++iteration)
             {
-                double mid = 0.5 * (lo + hi);
+                double mid = 0.5 * lo + 0.5 * hi;
+                if (mid == lo || mid == hi)
+                    break;
                 if (exp_xz_log_violation(mid, input_x, input_z) <= 0.0)
                     lo = mid;
                 else
@@ -366,7 +492,9 @@ __device__ static inline void project_exp_cone_section(double *point,
                 hi *= 2.0;
             for (int iteration = 0; iteration < 100; ++iteration)
             {
-                double mid = 0.5 * (lo + hi);
+                double mid = 0.5 * lo + 0.5 * hi;
+                if (mid == lo || mid == hi)
+                    break;
                 if (exp_xz_log_violation(mid, input_x, input_z) <= 0.0)
                     lo = mid;
                 else
@@ -400,6 +528,23 @@ __device__ static inline void project_exp_cone_section(double *point,
                                  &scaled_z);
             output_x = scaled_x / effective_x;
             output_z = scaled_z / effective_z;
+        }
+    }
+    else if (fixed_x && input_x == 0.0)
+    {
+        /* This section is the weighted projection onto 0 <= y <= z. */
+        if (input_y <= 0.0)
+        {
+            output_y = 0.0;
+            output_z = fmax(input_z, 0.0);
+        }
+        else
+        {
+            double weight_scale = fmax(weight_y, weight_z);
+            double wy = weight_y / weight_scale;
+            double wz = weight_z / weight_scale;
+            double sum = wy + wz;
+            output_y = output_z = fmax(0.0, (wy / sum) * input_y + (wz / sum) * input_z);
         }
     }
     else if (fixed_x)
@@ -525,6 +670,8 @@ __device__ static inline void project_exp_cone_section(double *point,
 }
 
 __global__ void project_exp_cone_kernel(double *__restrict__ primal_solution,
+                                        double *__restrict__ reflected_primal,
+                                        const double *__restrict__ current_primal,
                                         const double *__restrict__ variable_rescaling,
                                         double *__restrict__ warm_start,
                                         const int *__restrict__ start_idx,
@@ -549,15 +696,22 @@ __global__ void project_exp_cone_kernel(double *__restrict__ primal_solution,
     if (cone_section_has_fixed(is_fixed, s_idx, 3))
     {
         project_exp_cone_section(primal_solution, variable_rescaling, NULL, 0.0, warm_start + blk, s_idx, is_fixed);
-        return;
     }
+    else
+    {
+        double xo, yo, zo;
+        project_exp_cone_point(r1, r2, r3, d1, d2, d3, &xo, &yo, &zo);
 
-    double xo, yo, zo;
-    project_exp_cone_point(r1, r2, r3, d1, d2, d3, &xo, &yo, &zo);
-
-    primal_solution[s_idx + 0] = xo;
-    primal_solution[s_idx + 1] = yo;
-    primal_solution[s_idx + 2] = zo;
+        primal_solution[s_idx + 0] = xo;
+        primal_solution[s_idx + 1] = yo;
+        primal_solution[s_idx + 2] = zo;
+    }
+    if (reflected_primal)
+        for (int slot = 0; slot < 3; ++slot)
+        {
+            int index = s_idx + slot;
+            reflected_primal[index] = 2.0 * primal_solution[index] - current_primal[index];
+        }
 }
 
 __global__ void compute_cone_dual_residual_exp_kernel(double *__restrict__ dual_residual,
@@ -614,26 +768,19 @@ __global__ void compute_cone_dual_residual_exp_kernel(double *__restrict__ dual_
     dual_residual[s_idx + 2] = -zo * variable_rescaling[s_idx + 2];
 }
 
-/* 3-dim alpha-power cone K_a = {(x,y,z) : x >= 0, y >= 0, x^a * y^(1-a) >= |z|}.
-   Weighted projection: solves
-     min_{(x,y,z) in K_a}  0.5 * ( wx*(x-rx)^2 + wy*(y-ry)^2 + wz*(z-rz)^2 )
-   with wi > 0. In-cone test is metric-independent; opposite-cone test is not.
-   Bisection on rho = |z_proj| in [0, |r_z|] using KKT-derived formulas
-     x(rho) = 0.5 (rx + sqrt(rx^2 + 4 a (wz/wx) rho (|rz|-rho)))
-     y(rho) = 0.5 (ry + sqrt(ry^2 + 4 (1-a) (wz/wy) rho (|rz|-rho)))
-     G(rho) = x^a y^(1-a) - rho. */
 __global__ void project_exp_cone_diag_q_kernel(double *__restrict__ pdhg_primal,
                                                double *__restrict__ reflected_primal,
                                                const double *__restrict__ current_primal,
                                                const double *__restrict__ variable_rescaling,
                                                const double *__restrict__ Q_diag,
-                                               double tau,
+                                               const double *primal_step_size,
                                                double *__restrict__ warm_start,
                                                const int *__restrict__ start_idx,
                                                const int *__restrict__ v_dim,
                                                const char *__restrict__ is_fixed,
                                                int num_blocks)
 {
+    const double tau = *primal_step_size;
     (void)v_dim;
     int blk = blockIdx.x * blockDim.x + threadIdx.x;
     if (blk >= num_blocks)
@@ -644,11 +791,12 @@ __global__ void project_exp_cone_diag_q_kernel(double *__restrict__ pdhg_primal,
     if (cone_section_has_fixed(is_fixed, s_idx, 3))
     {
         project_exp_cone_section(pdhg_primal, variable_rescaling, Q_diag, tau, warm_start + blk, s_idx, is_fixed);
-        for (int slot = 0; slot < 3; ++slot)
-        {
-            int index = s_idx + slot;
-            reflected_primal[index] = 2.0 * pdhg_primal[index] - current_primal[index];
-        }
+        if (reflected_primal)
+            for (int slot = 0; slot < 3; ++slot)
+            {
+                int index = s_idx + slot;
+                reflected_primal[index] = 2.0 * pdhg_primal[index] - current_primal[index];
+            }
         return;
     }
 
@@ -693,20 +841,22 @@ __global__ void project_exp_cone_diag_q_kernel(double *__restrict__ pdhg_primal,
     pdhg_primal[s_idx + 1] = x2;
     pdhg_primal[s_idx + 2] = x3;
 
-    reflected_primal[s_idx + 0] = 2.0 * x1 - current_primal[s_idx + 0];
-    reflected_primal[s_idx + 1] = 2.0 * x2 - current_primal[s_idx + 1];
-    reflected_primal[s_idx + 2] = 2.0 * x3 - current_primal[s_idx + 2];
+    if (reflected_primal)
+    {
+        reflected_primal[s_idx + 0] = 2.0 * x1 - current_primal[s_idx + 0];
+        reflected_primal[s_idx + 1] = 2.0 * x2 - current_primal[s_idx + 1];
+        reflected_primal[s_idx + 2] = 2.0 * x3 - current_primal[s_idx + 2];
+    }
 }
 
-/* Direct (s,t) bisection in zeta = xi/sqrt(w_s w_t); alpha = sqrt(w_t/w_s) carries asymmetry. */
-
 static void launch_exp_thread_proj(
-    double *p, const double *vr, double *ws, const int *si, const int *vd, const double *pa, const char *isf, int n)
+    double *p, double *rp, const double *cp, const double *vr, double *ws,
+    const int *si, const int *vd, const double *pa, const char *isf, int n, void *stream)
 {
     (void)pa;
     int t = THREADS_PER_BLOCK;
     int b = (n + t - 1) / t;
-    project_exp_cone_kernel<<<b, t>>>(p, vr, ws, si, vd, isf, n);
+    project_exp_cone_kernel<<<b, t, 0, (cudaStream_t)stream>>>(p, rp, cp, vr, ws, si, vd, isf, n);
 }
 static void launch_exp_thread_dual(double *dr,
                                    double *cr,
@@ -731,18 +881,20 @@ static void launch_exp_thread_proj_diag_q(double *pp,
                                           const double *cp,
                                           const double *vr,
                                           const double *qd,
-                                          double tau,
+                                          const double *primal_step_size,
                                           double *ws,
                                           const int *si,
                                           const int *vd,
                                           const double *pa,
                                           const char *isf,
-                                          int n)
+                                          int n,
+                                          void *stream)
 {
     (void)pa;
     int t = THREADS_PER_BLOCK;
     int b = (n + t - 1) / t;
-    project_exp_cone_diag_q_kernel<<<b, t>>>(pp, rp, cp, vr, qd, tau, ws, si, vd, isf, n);
+    project_exp_cone_diag_q_kernel<<<b, t, 0, (cudaStream_t)stream>>>(
+        pp, rp, cp, vr, qd, primal_step_size, ws, si, vd, isf, n);
 }
 
 extern const cone_kernel_ops_t pdhcg_exp_cone_kernel_ops = {
