@@ -342,6 +342,7 @@ typedef struct
 
     char *objective_row_name;
     char *current_col_name;
+    int current_col_idx;
     double objective_constant;
     bool is_maximize;
     bool in_integer_block;
@@ -433,6 +434,7 @@ static void free_parser_state(MpsParserState *state);
 static int finalize_rows(MpsParserState *state);
 static int parse_rows_section(MpsParserState *state, char **tokens, int n_tokens);
 static int parse_columns_section(MpsParserState *state, char **tokens, int n_tokens);
+static int add_column_entries(MpsParserState *state, int col_idx, char **tokens, int pair_start_index, int n_tokens);
 static int parse_rhs_section(MpsParserState *state, char **tokens, int n_tokens);
 static int parse_ranges_section(MpsParserState *state, char **tokens, int n_tokens);
 static int parse_bounds_section(MpsParserState *state, char **tokens, int n_tokens);
@@ -537,14 +539,22 @@ qp_problem_t *read_mps_file(const char *filename)
         if (line[0] == '*' || line[0] == '\n' || line[0] == '\r')
             continue;
 
+        /* Split in place like strtok_r, which is slow enough to show up in large files. */
         char *tokens[6] = {NULL};
         int n_tokens = 0;
-        char *saveptr;
-        char *token = strtok_r(line, " \t\n\r", &saveptr);
-        while (token != NULL && n_tokens < 6)
+        char *cursor = line;
+        while (n_tokens < 6)
         {
-            tokens[n_tokens++] = token;
-            token = strtok_r(NULL, " \t\n\r", &saveptr);
+            while (*cursor == ' ' || *cursor == '\t' || *cursor == '\n' || *cursor == '\r')
+                cursor++;
+            if (*cursor == '\0')
+                break;
+            tokens[n_tokens++] = cursor;
+            while (*cursor != '\0' && *cursor != ' ' && *cursor != '\t' && *cursor != '\n' && *cursor != '\r')
+                cursor++;
+            if (*cursor == '\0')
+                break;
+            *cursor++ = '\0';
         }
         if (n_tokens == 0)
             continue;
@@ -866,6 +876,10 @@ static int parse_columns_section(MpsParserState *state, char **tokens, int n_tok
     const char *col_name = NULL;
     int pair_start_index;
 
+    /* Each line of a column repeats its name; reuse the index from the previous line. */
+    if (n_tokens % 2 != 0 && state->current_col_name && strcmp(tokens[0], state->current_col_name) == 0)
+        return add_column_entries(state, state->current_col_idx, tokens, 1, n_tokens);
+
     if (n_tokens % 2 != 0)
     {
         free(state->current_col_name);
@@ -896,7 +910,12 @@ static int parse_columns_section(MpsParserState *state, char **tokens, int n_tok
         return -1;
     if (state->col_map.size > old_num_columns && state->in_integer_block)
         state->col_binary_default[col_idx] = 1;
+    state->current_col_idx = col_idx;
+    return add_column_entries(state, col_idx, tokens, pair_start_index, n_tokens);
+}
 
+static int add_column_entries(MpsParserState *state, int col_idx, char **tokens, int pair_start_index, int n_tokens)
+{
     for (int i = pair_start_index; i + 1 < n_tokens; i += 2)
     {
         const char *row_name = tokens[i];
