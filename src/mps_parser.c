@@ -355,7 +355,8 @@ static int add_coo_entry(CooMatrix *coo, int row, int col, double value)
 {
     if (coo->nnz >= coo->capacity)
     {
-        size_t new_capacity = (coo->capacity == 0) ? 1024 : coo->capacity * 2;
+        /* Start small: every QCMATRIX row has its own accumulator. */
+        size_t new_capacity = (coo->capacity == 0) ? 8 : coo->capacity * 2;
         coo->row_indices = (int *)safe_realloc(coo->row_indices, new_capacity * sizeof(int));
         coo->col_indices = (int *)safe_realloc(coo->col_indices, new_capacity * sizeof(int));
         coo->values = (double *)safe_realloc(coo->values, new_capacity * sizeof(double));
