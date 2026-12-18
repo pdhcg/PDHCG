@@ -154,12 +154,15 @@ pdhcg_result_t *optimize(const pdhg_parameters_t *input_params, const qp_problem
 
     if (presolve_info && presolve_info->reduced_problem)
     {
-        if (!pdhcg_postsolve(presolve_info, result, original_problem))
+        pdhcg_postsolve_status_t postsolve = pdhcg_postsolve_detailed(presolve_info, result, original_problem);
+        if (postsolve == PDHCG_POSTSOLVE_FAILED)
         {
-            fprintf(stderr, "Error: PreFOS primal-dual postsolve failed.\n");
+            fprintf(stderr, "Error: PreFOS postsolve failed.\n");
             pdhcg_result_free(result);
             result = NULL;
         }
+        else if (postsolve == PDHCG_POSTSOLVE_PRIMAL_ONLY)
+            result->termination_reason = TERMINATION_REASON_UNSPECIFIED;
     }
     if (working_problem_needs_free)
     {

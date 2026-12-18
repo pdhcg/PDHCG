@@ -18,15 +18,28 @@ limitations under the License.
 #pragma once
 
 #include "pdhcg_types.h"
+#include "presolve_wrapper.h"
 
 #ifdef __cplusplus
 extern "C"
 {
 #endif
 
+    typedef enum
+    {
+        PDHCG_POSTSOLVE_FAILED = 0,  /* result is unchanged and still in reduced space */
+        PDHCG_POSTSOLVE_OK,          /* primal and dual solutions are in original space */
+        PDHCG_POSTSOLVE_PRIMAL_ONLY, /* primal is in original space; dual fields are zero */
+    } pdhcg_postsolve_status_t;
+
     pdhcg_result_t *optimize(const pdhg_parameters_t *params, const qp_problem_t *original_problem);
 
     int pdhcg_validate_fixed_cone_sections(const qp_problem_t *problem);
+
+    /* pdhcg_postsolve folds both failure kinds into 0; the solver must tell them apart. */
+    pdhcg_postsolve_status_t pdhcg_postsolve_detailed(const pdhcg_presolve_info_t *info,
+                                                      pdhcg_result_t *result,
+                                                      const qp_problem_t *original_problem);
 
 #ifdef __cplusplus
 }

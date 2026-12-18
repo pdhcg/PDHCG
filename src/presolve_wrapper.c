@@ -16,6 +16,7 @@ limitations under the License.
 
 #include "presolve_wrapper.h"
 #include "cone_utils.h"
+#include "solver.h"
 
 #ifdef PREFOS_AVAILABLE
 
@@ -942,7 +943,9 @@ pdhcg_result_t *pdhcg_create_result_from_presolve(const pdhcg_presolve_info_t *i
     return result;
 }
 
-int pdhcg_postsolve(const pdhcg_presolve_info_t *info, pdhcg_result_t *result, const qp_problem_t *original_problem)
+pdhcg_postsolve_status_t pdhcg_postsolve_detailed(const pdhcg_presolve_info_t *info,
+                                                  pdhcg_result_t *result,
+                                                  const qp_problem_t *original_problem)
 {
     const PreFOSPresolver *presolver;
     const PreFOSPresolvedProblem *reduced;
@@ -958,14 +961,14 @@ int pdhcg_postsolve(const pdhcg_presolve_info_t *info, pdhcg_result_t *result, c
     int dual_recovered = 1;
 
     if (!info || !info->presolver || !result || !original_problem)
-        return 0;
+        return PDHCG_POSTSOLVE_FAILED;
     presolver = (const PreFOSPresolver *)info->presolver;
     reduced = prefos_get_reduced_problem(presolver);
     if (!reduced)
-        return 0;
+        return PDHCG_POSTSOLVE_FAILED;
     if ((reduced->n > 0 && (!result->primal_solution || !result->reduced_cost)) ||
         (reduced->A.rows > 0 && !result->dual_solution))
-        return 0;
+        return PDHCG_POSTSOLVE_FAILED;
 
     reduced_y = (double *)allocate_array(reduced->A.rows, sizeof(double));
     reduced_z = (double *)allocate_array(reduced->n, sizeof(double));
@@ -1044,7 +1047,7 @@ int pdhcg_postsolve(const pdhcg_presolve_info_t *info, pdhcg_result_t *result, c
     free(prefos_z);
     if (!dual_recovered)
         fprintf(stderr, "Warning: PreFOS recovered the primal solution but not a valid original dual solution.\n");
-    return dual_recovered;
+    return dual_recovered ? PDHCG_POSTSOLVE_OK : PDHCG_POSTSOLVE_PRIMAL_ONLY;
 
 failure:
     free(reduced_y);
@@ -1054,7 +1057,7 @@ failure:
     free(prefos_z);
     free(original_y);
     free(original_z);
-    return 0;
+    return PDHCG_POSTSOLVE_FAILED;
 }
 
 void pdhcg_presolve_info_free(pdhcg_presolve_info_t *info)
@@ -1103,12 +1106,14 @@ pdhcg_result_t *pdhcg_create_result_from_presolve(const pdhcg_presolve_info_t *i
     return NULL;
 }
 
-int pdhcg_postsolve(const pdhcg_presolve_info_t *info, pdhcg_result_t *result, const qp_problem_t *original_problem)
+pdhcg_postsolve_status_t pdhcg_postsolve_detailed(const pdhcg_presolve_info_t *info,
+                                                  pdhcg_result_t *result,
+                                                  const qp_problem_t *original_problem)
 {
     (void)info;
     (void)result;
     (void)original_problem;
-    return 0;
+    return PDHCG_POSTSOLVE_FAILED;
 }
 
 void pdhcg_presolve_info_free(pdhcg_presolve_info_t *info)
@@ -1127,3 +1132,9 @@ int pdhcg_presolve_available(void)
 }
 
 #endif
+
+/* Public contract: nonzero only after a complete primal-dual recovery. */
+int pdhcg_postsolve(const pdhcg_presolve_info_t *info, pdhcg_result_t *result, const qp_problem_t *original_problem)
+{
+    return pdhcg_postsolve_detailed(info, result, original_problem) == PDHCG_POSTSOLVE_OK;
+}

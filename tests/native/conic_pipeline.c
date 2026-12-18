@@ -16,6 +16,7 @@ limitations under the License.
 
 #include "pdhcg.h"
 #include "presolve_wrapper.h"
+#include "solver.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -26,6 +27,7 @@ limitations under the License.
    backend archive, so the solve/postsolve ordering is tested in every build. */
 static int failures, presolve_calls, postsolve_calls, release_calls;
 static int reduced_order, reduced_affine, with_qcqp, solved_in_presolve;
+static pdhcg_postsolve_status_t postsolve_outcome;
 
 static void check(int condition, const char *message)
 {
@@ -116,7 +118,9 @@ pdhcg_result_t *pdhcg_create_result_from_presolve(const pdhcg_presolve_info_t *i
     return result;
 }
 
-int pdhcg_postsolve(const pdhcg_presolve_info_t *info, pdhcg_result_t *result, const qp_problem_t *original)
+pdhcg_postsolve_status_t pdhcg_postsolve_detailed(const pdhcg_presolve_info_t *info,
+                                                  pdhcg_result_t *result,
+                                                  const qp_problem_t *original)
 {
     ++postsolve_calls;
     int n = reduced_order == 1 ? 1 : 3;
@@ -138,6 +142,8 @@ int pdhcg_postsolve(const pdhcg_presolve_info_t *info, pdhcg_result_t *result, c
                         "postsolve receives restored reduced affine dual coordinates");
         }
     }
+    if (postsolve_outcome == PDHCG_POSTSOLVE_FAILED)
+        return PDHCG_POSTSOLVE_FAILED;
 
     double *x = calloc((size_t)original->num_variables, sizeof(double));
     double *y = calloc((size_t)original->num_constraints, sizeof(double));
@@ -158,7 +164,12 @@ int pdhcg_postsolve(const pdhcg_presolve_info_t *info, pdhcg_result_t *result, c
     result->reduced_cost = rc;
     result->num_variables = original->num_variables;
     result->num_constraints = original->num_constraints;
-    return 1;
+    return postsolve_outcome; /* PRIMAL_ONLY keeps the zero duals above. */
+}
+
+int pdhcg_postsolve(const pdhcg_presolve_info_t *info, pdhcg_result_t *result, const qp_problem_t *original)
+{
+    return pdhcg_postsolve_detailed(info, result, original) == PDHCG_POSTSOLVE_OK;
 }
 
 void pdhcg_presolve_info_free(pdhcg_presolve_info_t *info)
@@ -170,8 +181,9 @@ void pdhcg_presolve_info_free(pdhcg_presolve_info_t *info)
     free(info);
 }
 
-static void check_pipeline(int order, int affine, int qcqp, int early)
+static void check_pipeline(int order, int affine, int qcqp, int early, pdhcg_postsolve_status_t outcome)
 {
+    postsolve_outcome = outcome;
     reduced_order = order;
     reduced_affine = affine;
     with_qcqp = qcqp;
@@ -236,8 +248,14 @@ static void check_pipeline(int order, int affine, int qcqp, int early)
     pdhcg_result_t *result = solve_qp_problem(original, &params);
     check(presolve_calls == 1 && postsolve_calls == !early && release_calls == 1,
           "pipeline calls presolve, postsolve and cleanup exactly as required");
-    check(result && result->termination_reason == TERMINATION_REASON_OPTIMAL,
-          "reduced PSD solve reaches optimality");
+    if (outcome == PDHCG_POSTSOLVE_FAILED)
+        check(result == NULL, "failed postsolve does not return a reduced-space result");
+    else if (outcome == PDHCG_POSTSOLVE_PRIMAL_ONLY)
+        check(result && result->termination_reason == TERMINATION_REASON_UNSPECIFIED,
+              "primal-only postsolve keeps the recovered primal but not the optimal status");
+    else
+        check(result && result->termination_reason == TERMINATION_REASON_OPTIMAL,
+              "reduced PSD solve reaches optimality");
     if (result)
     {
         check(result->num_variables == n && result->num_constraints == m,
@@ -257,11 +275,13 @@ static void check_pipeline(int order, int affine, int qcqp, int early)
 
 int main(void)
 {
-    check_pipeline(1, 0, 0, 0);
-    check_pipeline(2, 0, 0, 0);
-    check_pipeline(2, 1, 0, 0);
-    check_pipeline(2, 0, 1, 0);
-    check_pipeline(2, 0, 0, 1);
+    check_pipeline(1, 0, 0, 0, PDHCG_POSTSOLVE_OK);
+    check_pipeline(2, 0, 0, 0, PDHCG_POSTSOLVE_OK);
+    check_pipeline(2, 1, 0, 0, PDHCG_POSTSOLVE_OK);
+    check_pipeline(2, 0, 1, 0, PDHCG_POSTSOLVE_OK);
+    check_pipeline(2, 0, 0, 1, PDHCG_POSTSOLVE_OK);
+    check_pipeline(2, 0, 0, 0, PDHCG_POSTSOLVE_PRIMAL_ONLY);
+    check_pipeline(2, 0, 0, 0, PDHCG_POSTSOLVE_FAILED);
     printf("conic presolve pipeline: %s\n", failures ? "FAIL" : "PASS");
     return failures ? EXIT_FAILURE : EXIT_SUCCESS;
 }
