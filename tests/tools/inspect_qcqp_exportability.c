@@ -22,7 +22,23 @@ limitations under the License.
 #include <stdlib.h>
 #include <string.h>
 
-static int extract_diag_signed(const CsrComponent *Q, int n, int nnz_max, int *sign_out)
+/* Count one entry of a diagonal matrix with one sign; -1 rejects the matrix. */
+static int add_diag_entry(int row, int col, double val, int *count, int *sign)
+{
+    if (col != row)
+        return -1;
+    if (val == 0.0)
+        return 0;
+    int s = (val > 0.0) ? +1 : -1;
+    if (*sign == 0)
+        *sign = s;
+    else if (*sign != s)
+        return -1;
+    (*count)++;
+    return 0;
+}
+
+static int diag_signed_csr(const CsrComponent *Q, int n, int *sign_out)
 {
     int count = 0;
     int sign = 0;
@@ -30,25 +46,28 @@ static int extract_diag_signed(const CsrComponent *Q, int n, int nnz_max, int *s
         return -1;
     for (int row = 0; row < n; ++row)
     {
-        int start = Q->row_ptr[row];
-        int end = Q->row_ptr[row + 1];
-        for (int k = start; k < end; ++k)
+        for (int k = Q->row_ptr[row]; k < Q->row_ptr[row + 1]; ++k)
         {
-            int col = Q->col_ind[k];
-            double val = Q->val[k];
-            if (col != row)
+            if (add_diag_entry(row, Q->col_ind[k], Q->val[k], &count, &sign) != 0)
                 return -1;
-            if (val == 0.0)
-                continue;
-            int s = (val > 0.0) ? +1 : -1;
-            if (sign == 0)
-                sign = s;
-            else if (sign != s)
-                return -1;
-            if (count >= nnz_max)
-                return -1;
-            count++;
         }
+    }
+    *sign_out = sign;
+    return count;
+}
+
+static int diag_signed_qc(const qp_problem_t *p, int qc, int *sign_out)
+{
+    int count = 0;
+    int sign = 0;
+    for (int k = p->quadratic_constraint_offsets[qc]; k < p->quadratic_constraint_offsets[qc + 1]; ++k)
+    {
+        if (add_diag_entry(p->quadratic_constraint_rows[k],
+                           p->quadratic_constraint_cols[k],
+                           p->quadratic_constraint_values[k],
+                           &count,
+                           &sign) != 0)
+            return -1;
     }
     *sign_out = sign;
     return count;
@@ -76,10 +95,9 @@ static int inspect_qc(const qp_problem_t *p,
     const int orig_k = p->num_quadratic_constraints;
     const int has_obj_q = p->objective_sparse_matrix_num_nonzeros > 0;
     const int is_obj_q = (has_obj_q && idx == orig_k);
-    CsrComponent *Q = is_obj_q ? p->objective_sparse_matrix : p->quadratic_constraint_matrices[idx];
-    int q_nnz = is_obj_q ? p->objective_sparse_matrix_num_nonzeros : p->quadratic_constraint_matrix_num_nonzeros[idx];
     int sign = 0;
-    int diag_nnz = extract_diag_signed(Q, p->num_variables, q_nnz, &sign);
+    int diag_nnz =
+        is_obj_q ? diag_signed_csr(p->objective_sparse_matrix, p->num_variables, &sign) : diag_signed_qc(p, idx, &sign);
     if (diag_nnz < 0)
     {
         *first_bad = idx;

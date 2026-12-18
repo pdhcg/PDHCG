@@ -165,20 +165,20 @@ qp_problem_t *deepcopy_problem(const qp_problem_t *prob)
     new_prob->num_quadratic_constraints = prob->num_quadratic_constraints;
     if (prob->num_quadratic_constraints > 0)
     {
-        int K = prob->num_quadratic_constraints;
+        size_t K = (size_t)prob->num_quadratic_constraints;
+        size_t nnz = (size_t)prob->quadratic_constraint_offsets[K];
         new_prob->quadratic_constraint_row_indices = safe_malloc(K * sizeof(int));
-        new_prob->quadratic_constraint_matrix_num_nonzeros = safe_malloc(K * sizeof(int));
-        new_prob->quadratic_constraint_matrices = safe_malloc(K * sizeof(CsrComponent *));
+        new_prob->quadratic_constraint_offsets = safe_malloc((K + 1) * sizeof(int));
         memcpy(new_prob->quadratic_constraint_row_indices, prob->quadratic_constraint_row_indices, K * sizeof(int));
-        memcpy(new_prob->quadratic_constraint_matrix_num_nonzeros,
-               prob->quadratic_constraint_matrix_num_nonzeros,
-               K * sizeof(int));
-        for (int i = 0; i < K; ++i)
+        memcpy(new_prob->quadratic_constraint_offsets, prob->quadratic_constraint_offsets, (K + 1) * sizeof(int));
+        if (nnz > 0)
         {
-            new_prob->quadratic_constraint_matrices[i] =
-                deepcopy_csr_component(prob->quadratic_constraint_matrices[i],
-                                       prob->num_variables,
-                                       prob->quadratic_constraint_matrix_num_nonzeros[i]);
+            new_prob->quadratic_constraint_rows = safe_malloc(nnz * sizeof(int));
+            new_prob->quadratic_constraint_cols = safe_malloc(nnz * sizeof(int));
+            new_prob->quadratic_constraint_values = safe_malloc(nnz * sizeof(double));
+            memcpy(new_prob->quadratic_constraint_rows, prob->quadratic_constraint_rows, nnz * sizeof(int));
+            memcpy(new_prob->quadratic_constraint_cols, prob->quadratic_constraint_cols, nnz * sizeof(int));
+            memcpy(new_prob->quadratic_constraint_values, prob->quadratic_constraint_values, nnz * sizeof(double));
         }
     }
 
@@ -526,14 +526,9 @@ void print_initial_info(const pdhg_parameters_t *params, const qp_problem_t *pro
     }
     if (problem->num_quadratic_constraints > 0)
     {
-        long total_q_nnz = 0;
-        for (int i = 0; i < problem->num_quadratic_constraints; ++i)
-        {
-            total_q_nnz += problem->quadratic_constraint_matrix_num_nonzeros[i];
-        }
-        printf("         + %d quadratic constraint(s), %ld Q-nnz total\n",
+        printf("         + %d quadratic constraint(s), %d Q-nnz total\n",
                problem->num_quadratic_constraints,
-               total_q_nnz);
+               problem->quadratic_constraint_offsets[problem->num_quadratic_constraints]);
     }
 
     printf("settings:\n");

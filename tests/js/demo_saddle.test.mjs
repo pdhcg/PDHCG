@@ -1,10 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {makeSaddleProblem, solveSaddle, objective, lagrangian, localPrimal, localDual,
-  saddleMetrics, projectBox} from '../docs/javascripts/demo-saddle-solver.mjs';
-import {buildTimeline, buildInnerTimeline, buildDualTimeline, sampleTimeline} from '../docs/javascripts/demo-saddle-timeline.mjs';
-import {demoExamples} from '../docs/javascripts/demo-saddle-comparison.mjs';
-import {subproblemGeometry} from '../docs/javascripts/demo-subproblem.mjs';
+  saddleMetrics, projectBox} from '../../docs/javascripts/demo-saddle-solver.mjs';
+import {buildTimeline, buildInnerTimeline, buildDualTimeline, sampleTimeline} from '../../docs/javascripts/demo-saddle-timeline.mjs';
+import {demoExamples} from '../../docs/javascripts/demo-saddle-comparison.mjs';
+import {subproblemGeometry} from '../../docs/javascripts/demo-subproblem.mjs';
 
 const near = (a, b, tol = 1e-10) => assert.ok(Math.abs(a - b) <= tol, `${a} differs from ${b}`);
 const nearPoint = (a,b,tol=1e-10) => a.forEach((v,i)=>near(v,b[i],tol));

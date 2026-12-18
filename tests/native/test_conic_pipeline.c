@@ -223,17 +223,15 @@ static void check_pipeline(int order, int affine, int qcqp, int early, pdhcg_pos
         original->num_quadratic_constraints = 1;
         original->quadratic_constraint_row_indices = malloc(sizeof(int));
         original->quadratic_constraint_row_indices[0] = 1;
-        original->quadratic_constraint_matrix_num_nonzeros = malloc(sizeof(int));
-        original->quadratic_constraint_matrix_num_nonzeros[0] = 1;
-        original->quadratic_constraint_matrices = malloc(sizeof(CsrComponent *));
-        CsrComponent *matrix = calloc(1, sizeof(*matrix));
-        original->quadratic_constraint_matrices[0] = matrix;
-        matrix->row_ptr = calloc(7, sizeof(int));
-        matrix->row_ptr[6] = 1;
-        matrix->col_ind = malloc(sizeof(int));
-        matrix->col_ind[0] = 5;
-        matrix->val = malloc(sizeof(double));
-        matrix->val[0] = 1;
+        original->quadratic_constraint_offsets = malloc(2 * sizeof(int));
+        original->quadratic_constraint_offsets[0] = 0;
+        original->quadratic_constraint_offsets[1] = 1;
+        original->quadratic_constraint_rows = malloc(sizeof(int));
+        original->quadratic_constraint_rows[0] = 5;
+        original->quadratic_constraint_cols = malloc(sizeof(int));
+        original->quadratic_constraint_cols[0] = 5;
+        original->quadratic_constraint_values = malloc(sizeof(double));
+        original->quadratic_constraint_values[0] = 1;
     }
     pdhg_parameters_t params;
     set_default_parameters(&params);

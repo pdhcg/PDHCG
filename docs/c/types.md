@@ -214,8 +214,10 @@ typedef struct {
 
   int num_quadratic_constraints;
   int *quadratic_constraint_row_indices;
-  CsrComponent **quadratic_constraint_matrices;
-  int *quadratic_constraint_matrix_num_nonzeros;
+  int *quadratic_constraint_offsets;
+  int *quadratic_constraint_rows;
+  int *quadratic_constraint_cols;
+  double *quadratic_constraint_values;
   cone_blocks_t cones;
   int num_original_variables;
 
@@ -230,6 +232,14 @@ lower and upper bounds. Affine rows follow with infinite scalar bounds;
 `affine_cone_offset` is zero on scalar rows, and stored affine cone `start_idx`
 values are global internal row indices. Consequently, `dual_start` and returned
 dual solutions have length `rows(A) + rows(F)` and order `[dual_A, dual_F]`.
+
+Quadratic constraints come from `QCMATRIX` sections of QPS files. Constraint
+`i` attaches the entries `(quadratic_constraint_rows[k],
+quadratic_constraint_cols[k], quadratic_constraint_values[k])`, for
+`quadratic_constraint_offsets[i] <= k < quadratic_constraint_offsets[i + 1]`,
+to row `quadratic_constraint_row_indices[i]`. `quadratic_constraint_offsets`
+has `num_quadratic_constraints + 1` entries and starts at zero. The parser
+orders each constraint's entries by row.
 
 ## Restart Parameters
 

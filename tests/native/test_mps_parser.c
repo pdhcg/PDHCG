@@ -19,6 +19,8 @@ limitations under the License.
 
 #include <math.h>
 #include <stdio.h>
+#include <string.h>
+#include <zlib.h>
 
 #define CHECK(condition)                                                                                               \
     do                                                                                                                 \
@@ -250,6 +252,184 @@ static int test_optional_and_unsupported_sections(void)
     return 0;
 }
 
+static int test_repeated_qcmatrix_sections(int compressed)
+{
+    /* More rows than the initial accumulator capacity exercise reallocations.
+       Visit rows in reverse order, then append to each in forward order. */
+    enum { NUM_ROWS = 24 };
+    char model[8192];
+    size_t used = (size_t)snprintf(model, sizeof(model), "NAME QCINDEX\nROWS\n N OBJ\n");
+    for (int row = 0; row < NUM_ROWS; ++row)
+        used += (size_t)snprintf(model + used, sizeof(model) - used, " L R%d\n", row);
+    used += (size_t)snprintf(model + used,
+                            sizeof(model) - used,
+                            "COLUMNS\n X OBJ 1\n Y OBJ 0\nQCMATRIX OBJ\n X X 2\n");
+    for (int row = NUM_ROWS - 1; row >= 0; --row)
+        used += (size_t)snprintf(model + used,
+                                sizeof(model) - used,
+                                "QCMATRIX R%d\n X X %d\n",
+                                row,
+                                row + 1);
+    used += (size_t)snprintf(model + used,
+                            sizeof(model) - used,
+                            "QCMATRIX UNKNOWN\n X X 999\nQCMATRIX OBJ\n Y Y 3\n");
+    for (int row = 0; row < NUM_ROWS; ++row)
+        used += (size_t)snprintf(model + used,
+                                sizeof(model) - used,
+                                "QCMATRIX R%d\n Y Y %d\n",
+                                row,
+                                2 * (row + 1));
+    used += (size_t)snprintf(model + used, sizeof(model) - used, "ENDATA\n");
+    CHECK(used < sizeof(model));
+
+    const char *path = compressed ? "test_mps_parser_qcmatrix_tmp.mps.gz" : "test_mps_parser_qcmatrix_tmp.mps";
+    if (compressed)
+    {
+        gzFile file = gzopen(path, "wb");
+        CHECK(file != NULL);
+        int write_ok = gzputs(file, model) >= 0;
+        int close_status = gzclose(file);
+        CHECK(write_ok && close_status == Z_OK);
+    }
+    else
+        CHECK(write_model(path, model));
+    qp_problem_t *problem = read_mps_file(path);
+    remove(path);
+    CHECK(problem != NULL);
+    CHECK(problem->num_variables == 2);
+    CHECK(problem->num_constraints == NUM_ROWS);
+    CHECK(problem->num_quadratic_constraints == NUM_ROWS);
+    CHECK(problem->objective_sparse_matrix_num_nonzeros == 2);
+    CHECK(check_close(problem->objective_sparse_matrix->val[0], 2.0));
+    CHECK(check_close(problem->objective_sparse_matrix->val[1], 3.0));
+    CHECK(problem->quadratic_constraint_offsets[0] == 0);
+    for (int qc = 0; qc < NUM_ROWS; ++qc)
+    {
+        int row = NUM_ROWS - 1 - qc;
+        int begin = problem->quadratic_constraint_offsets[qc];
+        CHECK(problem->quadratic_constraint_row_indices[qc] == row);
+        CHECK(begin == 2 * qc && problem->quadratic_constraint_offsets[qc + 1] == begin + 2);
+        CHECK(problem->quadratic_constraint_rows[begin] == 0 && problem->quadratic_constraint_cols[begin] == 0);
+        CHECK(problem->quadratic_constraint_rows[begin + 1] == 1 && problem->quadratic_constraint_cols[begin + 1] == 1);
+        CHECK(check_close(problem->quadratic_constraint_values[begin], (double)(row + 1)));
+        CHECK(check_close(problem->quadratic_constraint_values[begin + 1], 2.0 * (row + 1)));
+    }
+    qp_problem_free(problem);
+    return 0;
+}
+
+static int test_quadratic_constraint_entry_order(void)
+{
+    /* C1 lists its entries out of row order and C2 has only a zero entry. */
+    static const char model[] = "NAME QCORDER\n"
+                                "ROWS\n"
+                                " N OBJ\n"
+                                " L C1\n"
+                                " L C2\n"
+                                " L C3\n"
+                                "COLUMNS\n"
+                                " X OBJ 1 C1 1\n"
+                                " Y OBJ 1 C3 1\n"
+                                "RHS\n"
+                                " RHS C1 1 C3 1\n"
+                                "QCMATRIX C3\n"
+                                " Y Y 5\n"
+                                "QCMATRIX C1\n"
+                                " Y X 1\n"
+                                " X Y 2\n"
+                                " X X 3\n"
+                                " Y Y 4\n"
+                                "QCMATRIX C2\n"
+                                " X X 0\n"
+                                "ENDATA\n";
+    const char *path = "test_mps_parser_qcorder_tmp.mps";
+    CHECK(write_model(path, model));
+    qp_problem_t *problem = read_mps_file(path);
+    remove(path);
+    CHECK(problem != NULL);
+    CHECK(problem->num_quadratic_constraints == 2);
+    CHECK(problem->quadratic_constraint_row_indices[0] == 2 && problem->quadratic_constraint_row_indices[1] == 0);
+    const int *offsets = problem->quadratic_constraint_offsets;
+    CHECK(offsets[0] == 0 && offsets[1] == 1 && offsets[2] == 5);
+    const int rows[] = {1, 0, 0, 1, 1}, cols[] = {1, 1, 0, 0, 1};
+    const double values[] = {5, 2, 3, 1, 4};
+    for (int k = 0; k < 5; ++k)
+    {
+        CHECK(problem->quadratic_constraint_rows[k] == rows[k]);
+        CHECK(problem->quadratic_constraint_cols[k] == cols[k]);
+        CHECK(check_close(problem->quadratic_constraint_values[k], values[k]));
+    }
+    qp_problem_free(problem);
+    return 0;
+}
+
+static int test_many_names(void)
+{
+    /* Enough names to grow both name maps several times. Column j has one
+       entry in row 7j mod NUM, so every row and column is looked up after
+       the maps have been resized. */
+    enum { NUM = 3000 };
+    static char model[NUM * 48 + 256];
+    size_t used = (size_t)snprintf(model, sizeof(model), "NAME MANY\nROWS\n N OBJ\n");
+    for (int row = 0; row < NUM; ++row)
+        used += (size_t)snprintf(model + used, sizeof(model) - used, " E ROW%d\n", row);
+    used += (size_t)snprintf(model + used, sizeof(model) - used, "COLUMNS\n");
+    for (int col = 0; col < NUM; ++col)
+        used += (size_t)snprintf(model + used, sizeof(model) - used, " COL%d ROW%d %d\n", col, 7 * col % NUM, col + 1);
+    used += (size_t)snprintf(model + used, sizeof(model) - used, "ENDATA\n");
+    CHECK(used < sizeof(model));
+
+    const char *path = "test_mps_parser_names_tmp.mps";
+    CHECK(write_model(path, model));
+    qp_problem_t *problem = read_mps_file(path);
+    remove(path);
+    CHECK(problem != NULL);
+    CHECK(problem->num_variables == NUM && problem->num_constraints == NUM);
+    const CsrComponent *A = problem->constraint_matrix;
+    for (int col = 0; col < NUM; ++col)
+    {
+        int row = 7 * col % NUM;
+        CHECK(A->row_ptr[row + 1] - A->row_ptr[row] == 1);
+        CHECK(A->col_ind[A->row_ptr[row]] == col);
+        CHECK(check_close(A->val[A->row_ptr[row]], col + 1.0));
+    }
+    qp_problem_free(problem);
+    return 0;
+}
+
+static int test_maximize_keeps_quadratic_constraints(void)
+{
+    /* max x subject to x^2 <= 4: only the objective changes sign. */
+    static const char model[] = "NAME MAXQC\n"
+                                "OBJSENSE\n"
+                                "    MAX\n"
+                                "ROWS\n"
+                                " N OBJ\n"
+                                " L C1\n"
+                                "COLUMNS\n"
+                                " X OBJ 1\n"
+                                "RHS\n"
+                                " RHS C1 4\n"
+                                "BOUNDS\n"
+                                " FR BND X\n"
+                                "QCMATRIX C1\n"
+                                " X X 1\n"
+                                "ENDATA\n";
+    const char *path = "test_mps_parser_maxqc_tmp.mps";
+    CHECK(write_model(path, model));
+    qp_problem_t *problem = read_mps_file(path);
+    remove(path);
+    CHECK(problem != NULL);
+    CHECK(check_close(problem->objective_vector[0], -1.0));
+    CHECK(problem->num_quadratic_constraints == 1);
+    CHECK(check_close(problem->quadratic_constraint_values[0], 1.0));
+    qp_problem_t *socp = qcqp_to_socp_qp(problem, CONE_ROTATED_SOC);
+    CHECK(socp != NULL);
+    qp_problem_free(socp);
+    qp_problem_free(problem);
+    return 0;
+}
+
 int main(void)
 {
     CHECK(test_missing_file() == 0);
@@ -258,5 +438,10 @@ int main(void)
     CHECK(test_no_objective_row() == 0);
     CHECK(test_multiline_objective_sense() == 0);
     CHECK(test_optional_and_unsupported_sections() == 0);
+    CHECK(test_repeated_qcmatrix_sections(0) == 0);
+    CHECK(test_repeated_qcmatrix_sections(1) == 0);
+    CHECK(test_quadratic_constraint_entry_order() == 0);
+    CHECK(test_maximize_keeps_quadratic_constraints() == 0);
+    CHECK(test_many_names() == 0);
     return 0;
 }

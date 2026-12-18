@@ -67,34 +67,29 @@ void restore_qcqp_result_dimensions(pdhcg_result_t *result, const qp_problem_t *
     result->num_nonzeros = original->constraint_matrix_num_nonzeros;
 }
 
-static int
-extract_diag_signed(const CsrComponent *Q, int n, int nnz_max, int *out_cols, double *out_vals, int *sign_out)
+/* Return the nonzero diagonal of quadratic constraint qc as (column, |value|),
+   or -1 unless every entry lies on the diagonal and all values share a sign. */
+static int extract_diag_signed(const qp_problem_t *problem, int qc, int *out_cols, double *out_vals, int *sign_out)
 {
     int count = 0;
     int sign = 0;
-    for (int row = 0; row < n; ++row)
+    for (int k = problem->quadratic_constraint_offsets[qc]; k < problem->quadratic_constraint_offsets[qc + 1]; ++k)
     {
-        int start = Q->row_ptr[row];
-        int end = Q->row_ptr[row + 1];
-        for (int k = start; k < end; ++k)
-        {
-            int col = Q->col_ind[k];
-            double val = Q->val[k];
-            if (col != row)
-                return -1;
-            if (val == 0.0)
-                continue;
-            int s = (val > 0.0) ? +1 : -1;
-            if (sign == 0)
-                sign = s;
-            else if (sign != s)
-                return -1;
-            if (count >= nnz_max)
-                return -1;
-            out_cols[count] = col;
-            out_vals[count] = (val > 0.0) ? val : -val;
-            count++;
-        }
+        int row = problem->quadratic_constraint_rows[k];
+        int col = problem->quadratic_constraint_cols[k];
+        double val = problem->quadratic_constraint_values[k];
+        if (col != row || row < 0 || row >= problem->num_variables)
+            return -1;
+        if (val == 0.0)
+            continue;
+        int s = (val > 0.0) ? +1 : -1;
+        if (sign == 0)
+            sign = s;
+        else if (sign != s)
+            return -1;
+        out_cols[count] = col;
+        out_vals[count] = (val > 0.0) ? val : -val;
+        count++;
     }
     *sign_out = sign;
     return count;
@@ -132,12 +127,11 @@ qp_problem_t *qcqp_to_socp_qp(const qp_problem_t *orig, cone_type_t default_type
     long total_v = 0;
     for (int i = 0; i < K; ++i)
     {
-        CsrComponent *Q = orig->quadratic_constraint_matrices[i];
-        int nnz = orig->quadratic_constraint_matrix_num_nonzeros[i];
+        int nnz = orig->quadratic_constraint_offsets[i + 1] - orig->quadratic_constraint_offsets[i];
         int *cols = (int *)safe_malloc((nnz > 0 ? nnz : 1) * sizeof(int));
         double *qjj = (double *)safe_malloc((nnz > 0 ? nnz : 1) * sizeof(double));
         int sign = 0;
-        int k = extract_diag_signed(Q, n_orig, nnz, cols, qjj, &sign);
+        int k = extract_diag_signed(orig, i, cols, qjj, &sign);
         if (k < 0)
         {
             fprintf(stderr,

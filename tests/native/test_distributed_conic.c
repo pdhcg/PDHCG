@@ -387,36 +387,20 @@ static qp_problem_t *make_qcqp_problem(void)
 
     problem->num_quadratic_constraints = 1;
     problem->quadratic_constraint_row_indices = (int *)calloc(1, sizeof(int));
-    problem->quadratic_constraint_matrix_num_nonzeros = (int *)calloc(1, sizeof(int));
-    problem->quadratic_constraint_matrices = (CsrComponent **)calloc(1, sizeof(CsrComponent *));
-    CsrComponent *Q = (CsrComponent *)calloc(1, sizeof(CsrComponent));
-    if (!problem->quadratic_constraint_row_indices || !problem->quadratic_constraint_matrix_num_nonzeros ||
-        !problem->quadratic_constraint_matrices || !Q)
+    problem->quadratic_constraint_offsets = (int *)malloc(2 * sizeof(int));
+    problem->quadratic_constraint_rows = (int *)calloc(1, sizeof(int));
+    problem->quadratic_constraint_cols = (int *)calloc(1, sizeof(int));
+    problem->quadratic_constraint_values = (double *)malloc(sizeof(double));
+    if (!problem->quadratic_constraint_row_indices || !problem->quadratic_constraint_offsets ||
+        !problem->quadratic_constraint_rows || !problem->quadratic_constraint_cols ||
+        !problem->quadratic_constraint_values)
     {
-        free(Q);
         qp_problem_free(problem);
         return NULL;
     }
-    Q->row_ptr = (int *)malloc(2 * sizeof(int));
-    Q->col_ind = (int *)malloc(sizeof(int));
-    Q->val = (double *)malloc(sizeof(double));
-    if (!Q->row_ptr || !Q->col_ind || !Q->val)
-    {
-        free(Q->row_ptr);
-        free(Q->col_ind);
-        free(Q->val);
-        free(Q);
-        problem->quadratic_constraint_matrices[0] = NULL;
-        qp_problem_free(problem);
-        return NULL;
-    }
-    Q->row_ptr[0] = 0;
-    Q->row_ptr[1] = 1;
-    Q->col_ind[0] = 0;
-    Q->val[0] = 1.0;
-    problem->quadratic_constraint_row_indices[0] = 0;
-    problem->quadratic_constraint_matrix_num_nonzeros[0] = 1;
-    problem->quadratic_constraint_matrices[0] = Q;
+    problem->quadratic_constraint_offsets[0] = 0;
+    problem->quadratic_constraint_offsets[1] = 1;
+    problem->quadratic_constraint_values[0] = 1.0;
     return problem;
 }
 

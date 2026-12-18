@@ -650,17 +650,11 @@ void qp_problem_free(qp_problem_t *prob)
     free(prob->dual_start);
     csr_component_free(prob->objective_lowrank_middle_matrix);
     free(prob->objective_lowrank_middle_matrix);
-    if (prob->quadratic_constraint_matrices)
-    {
-        for (int i = 0; i < prob->num_quadratic_constraints; ++i)
-        {
-            csr_component_free(prob->quadratic_constraint_matrices[i]);
-            free(prob->quadratic_constraint_matrices[i]);
-        }
-        free(prob->quadratic_constraint_matrices);
-    }
     free(prob->quadratic_constraint_row_indices);
-    free(prob->quadratic_constraint_matrix_num_nonzeros);
+    free(prob->quadratic_constraint_offsets);
+    free(prob->quadratic_constraint_rows);
+    free(prob->quadratic_constraint_cols);
+    free(prob->quadratic_constraint_values);
     cone_blocks_free(&prob->cones);
     cone_blocks_free(&prob->affine_cones);
     memset(prob, 0, sizeof(*prob));

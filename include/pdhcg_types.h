@@ -126,10 +126,15 @@ extern "C"
         double *affine_cone_offset;
         cone_blocks_t affine_cones;
 
+        /* Quadratic constraint i adds the matrix with entries (rows[k], cols[k],
+           values[k]), k in [offsets[i], offsets[i + 1]), to canonical row
+           quadratic_constraint_row_indices[i]. Storage is O(K + nonzeros). */
         int num_quadratic_constraints;
         int *quadratic_constraint_row_indices;
-        CsrComponent **quadratic_constraint_matrices;
-        int *quadratic_constraint_matrix_num_nonzeros;
+        int *quadratic_constraint_offsets;
+        int *quadratic_constraint_rows;
+        int *quadratic_constraint_cols;
+        double *quadratic_constraint_values;
 
         cone_blocks_t cones;
         int num_original_variables;
