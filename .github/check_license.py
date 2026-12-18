@@ -36,7 +36,7 @@ LICENSE_SHA256 = "326679c4830fda99c8c9e06a19329530b274507e06e0bb8ea8cd1fb42f8b4d
 SOURCE_SUFFIXES = {".c", ".h", ".cu", ".cuh", ".cpp", ".hpp", ".py", ".pyi", ".cmake", ".js"}
 SOURCE_DIRS = (
     "src", "include", "internal", "distributed", "python", "pdhcg", "python_bindings",
-    "cmake", "test", "tests", "docs", ".github",
+    "cmake", "tests", "docs", ".github",
 )
 
 

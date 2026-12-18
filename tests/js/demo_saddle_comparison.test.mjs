@@ -1,9 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {demoExamples, createComparison, sampleComparison, buildComparisonStory, sampleComparisonStory} from '../docs/javascripts/demo-saddle-comparison.mjs';
-import {makeSaddleProblem, solveSaddle} from '../docs/javascripts/demo-saddle-solver.mjs';
-import {makeConicProblem, solveConic, projectSOC, conicMetrics, conicLagrangian} from '../docs/javascripts/demo-conic-solver.mjs';
-import {subproblemGeometry} from '../docs/javascripts/demo-subproblem.mjs';
+import {demoExamples, createComparison, sampleComparison, buildComparisonStory, sampleComparisonStory} from '../../docs/javascripts/demo-saddle-comparison.mjs';
+import {makeSaddleProblem, solveSaddle} from '../../docs/javascripts/demo-saddle-solver.mjs';
+import {makeConicProblem, solveConic, projectSOC, conicMetrics, conicLagrangian} from '../../docs/javascripts/demo-conic-solver.mjs';
+import {subproblemGeometry} from '../../docs/javascripts/demo-subproblem.mjs';
 
 const near = (a,b,tolerance=1e-10) => assert.ok(Math.abs(a-b)<=tolerance,`${a} differs from ${b}`);
 const nearPoint = (a,b,tolerance=1e-10) => a.forEach((v,i)=>near(v,b[i],tolerance));

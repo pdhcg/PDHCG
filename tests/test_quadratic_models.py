@@ -1,0 +1,178 @@
+# Copyright 2026 Hongpei Li
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#         http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Quadratic objectives Q + R^T D R built through the Python API.
+
+The small models have closed-form solutions. The low-rank middle matrix D is
+checked against equivalent models without D: folding a PSD D into R, or
+expanding an indefinite D into an explicit Q.
+"""
+
+import numpy as np
+import pytest
+import scipy.sparse as sp
+
+from pdhcg import PDHCG, Model
+
+
+def configure(model, tolerance=1e-6, iteration_limit=None):
+    model.setParams(
+        Presolve=False, LogLevel=0, TimeLimit=30.0,
+        OptimalityTol=tolerance, FeasibilityTol=tolerance,
+    )
+    if iteration_limit is not None:
+        model.setParam("IterationLimit", iteration_limit)
+    return model
+
+
+def unit_simplex_model(**objective):
+    # x1 + x2 = 1, x >= 0
+    return configure(Model(
+        constraint_matrix=np.array([[1.0, 1.0]]),
+        constraint_lower_bound=[1.0], constraint_upper_bound=[1.0],
+        variable_lower_bound=[0.0, 0.0], **objective,
+    ))
+
+
+def assert_solution(model, x, objective):
+    assert model.Status == "OPTIMAL"
+    np.testing.assert_allclose(model.X, x, rtol=0, atol=1e-4)
+    assert model.ObjVal == pytest.approx(objective, abs=1e-4)
+
+
+def test_low_rank_only(solver_device):
+    # 0.5 ||x||^2 on the simplex: x = (1/2, 1/2).
+    model = unit_simplex_model(
+        objective_vector=[0.0, 0.0], objective_matrix_low_rank=sp.eye(2, format="csc"),
+    )
+    model.optimize(device=solver_device)
+    assert_solution(model, [0.5, 0.5], 0.25)
+
+
+def test_sparse_and_low_rank(solver_device):
+    # 0.5 x^T (2I) x + 0.5 ||x||^2 on the simplex: x = (1/2, 1/2).
+    model = unit_simplex_model(
+        objective_vector=[0.0, 0.0],
+        objective_matrix=sp.diags([2.0, 2.0], format="csc"),
+        objective_matrix_low_rank=sp.eye(2, format="csc"),
+    )
+    model.optimize(device=solver_device)
+    assert_solution(model, [0.5, 0.5], 0.75)
+
+
+def test_without_constraint_matrix(solver_device):
+    # Unconstrained min x1^2 + x2^2 - 2 x1 - 2 x2: x = (1, 1).
+    model = configure(Model(
+        objective_vector=[-2.0, -2.0], objective_matrix=sp.diags([2.0, 2.0], format="csc"),
+    ))
+    model.optimize(device=solver_device)
+    assert_solution(model, [1.0, 1.0], -2.0)
+
+
+def test_sparse_diagonal(solver_device):
+    # 2 x1^2 + x2^2 + x1 + x2 on the simplex: x = (1/3, 2/3).
+    model = unit_simplex_model(
+        objective_vector=[1.0, 1.0], objective_matrix=sp.diags([4.0, 2.0], format="csc"),
+    )
+    model.optimize(device=solver_device)
+    assert_solution(model, [1.0 / 3.0, 2.0 / 3.0], 5.0 / 3.0)
+
+
+def random_problem(seed, n=40, rank=6, rows=20):
+    rng = np.random.default_rng(seed)
+    r = rng.standard_normal((rank, n)) * 0.5
+    r[np.abs(r) < 0.25] = 0.0
+    a = sp.csr_matrix(rng.standard_normal((rows, n)))
+    return sp.csr_matrix(r), a, rng.standard_normal(n), rng.standard_normal(rows)
+
+
+def solve(device, r, a, c, b, *, d=None, q=None, iteration_limit=5000):
+    model = configure(Model(
+        objective_vector=c, constraint_matrix=a,
+        constraint_lower_bound=b, constraint_upper_bound=b,
+        objective_matrix=q, objective_matrix_low_rank=r, objective_matrix_low_rank_middle=d,
+        variable_lower_bound=np.full(c.size, -10.0), variable_upper_bound=np.full(c.size, 10.0),
+    ), tolerance=1e-4, iteration_limit=iteration_limit)
+    model.ModelSense = PDHCG.MINIMIZE
+    model.optimize(device=device)
+    assert model.Status in ("OPTIMAL", "ITERATION_LIMIT")
+    return model.X, model.ObjVal
+
+
+def assert_close(x, y):
+    np.testing.assert_allclose(x, y, rtol=1e-2, atol=1e-2)
+
+
+def test_identity_middle_matches_no_middle(solver_device):
+    r, a, c, b = random_problem(seed=0)
+    assert_close(solve(solver_device, r, a, c, b)[0],
+                 solve(solver_device, r, a, c, b, d=np.ones(6))[0])
+
+
+def test_diagonal_middle_matches_folded_r(solver_device):
+    r, a, c, b = random_problem(seed=1)
+    d = np.array([0.3, 1.7, 0.9, 2.4, 0.5, 1.1])
+    # R^T D R = (sqrt(D) R)^T (sqrt(D) R) because D is positive.
+    folded = sp.diags(np.sqrt(d)) @ r
+    assert_close(solve(solver_device, folded, a, c, b)[0],
+                 solve(solver_device, r, a, c, b, d=d)[0])
+
+
+def test_dense_middle_matches_folded_r(solver_device):
+    r, a, c, b = random_problem(seed=2)
+    m = np.random.default_rng(3).standard_normal((6, 6))
+    d = m.T @ m + 0.2 * np.eye(6)
+    d = 0.5 * (d + d.T)
+    # With D = L L^T, R^T D R = (L^T R)^T (L^T R).
+    folded = sp.csr_matrix(np.linalg.cholesky(d).T @ r.toarray())
+    assert_close(solve(solver_device, folded, a, c, b)[0],
+                 solve(solver_device, r, a, c, b, d=d)[0])
+
+
+def test_indefinite_middle_matches_explicit_q(solver_device):
+    r, a, c, b = random_problem(seed=3)
+    m = np.random.default_rng(4).standard_normal((6, 6))
+    eigenvalues, eigenvectors = np.linalg.eigh(m.T @ m)
+    eigenvalues[0] = -0.3
+    d = eigenvectors @ np.diag(eigenvalues) @ eigenvectors.T
+    d = 0.5 * (d + d.T)
+    assert np.min(np.linalg.eigvalsh(d)) < 0
+    # An indefinite D cannot be folded into R; compare with Q = R^T D R.
+    dense_r = r.toarray()
+    q = dense_r.T @ d @ dense_r
+    q = 0.5 * (q + q.T)
+    _, expected = solve(solver_device, None, a, c, b, q=sp.csr_matrix(q), iteration_limit=20000)
+    _, actual = solve(solver_device, r, a, c, b, d=d, iteration_limit=20000)
+    # The objective is the most stable quantity on a nonconvex problem.
+    assert abs(expected - actual) / (abs(expected) + 1.0) < 1e-3
+
+
+def test_sparse_middle_matches_dense_middle(solver_device):
+    r, a, c, b = random_problem(seed=4)
+    m = np.random.default_rng(5).standard_normal((6, 6))
+    d = m.T @ m + 0.2 * np.eye(6)
+    d = 0.5 * (d + d.T)
+    mask = np.abs(d) > 0.3
+    mask |= mask.T
+    np.fill_diagonal(mask, True)
+    d = np.where(mask, d, 0.0)
+    assert_close(solve(solver_device, r, a, c, b, d=d)[0],
+                 solve(solver_device, r, a, c, b, d=sp.csr_matrix(d))[0])
+
+
+def test_sparse_diagonal_middle_matches_vector(solver_device):
+    r, a, c, b = random_problem(seed=6)
+    d = np.array([0.3, 1.7, 0.9, 2.4, 0.5, 1.1])
+    assert_close(solve(solver_device, r, a, c, b, d=d)[0],
+                 solve(solver_device, r, a, c, b, d=sp.diags(d).tocsr())[0])
