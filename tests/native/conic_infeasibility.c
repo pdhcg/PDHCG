@@ -227,6 +227,14 @@ static void check_affine_certificates(const geometry_t *geometry, int scaling)
     memcpy(data.offset, geometry->ray, 3 * sizeof(double));
     evaluate(&data, scaling, zero, geometry->dual, TERMINATION_REASON_UNSPECIFIED);
 
+    /* With F = d in K, x = t stays feasible for all t >= 0 and c = -1 decreases
+       without bound: Fd and its projection both lie in K. */
+    memcpy(data.f, geometry->ray, 3 * sizeof(double));
+    data.c[0] = -1;
+    const double direction[] = {1};
+    evaluate(&data, scaling, direction, zero, TERMINATION_REASON_DUAL_INFEASIBLE);
+    data.c[0] = 0;
+
     /* Strongly nonuniform F: y_linear=-1 and y_cone=w exactly cancel
        stationarity in [w'F; F], with certificate objective 1. */
     data.n = 3;

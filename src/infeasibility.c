@@ -25,8 +25,8 @@ limitations under the License.
 #include <stdlib.h>
 
 /* Cone projections are accurate to about 1e-13 of their input. A larger
-   dual-cone violation means a projection failed outright (GitHub issue #20). */
-#define DUAL_CONE_TOLERANCE 1e-6
+   cone violation means a projection failed outright (GitHub issue #20). */
+#define CONE_CHECK_TOLERANCE 1e-6
 
 static bool has_affine_cones(const pdhg_solver_state_t *state)
 {
@@ -132,10 +132,11 @@ static double *copy_to_host(const double *device, int count)
     return host;
 }
 
-/* Worst dual-cone violation of the plain blocks, relative to each block's
-   input scale. value holds d .* u: the scaled cone is diag(d) K, so u lies in
-   its dual exactly when d .* u lies in K*. */
-static double worst_dual_cone_violation(const cone_blocks_t *blocks, const double *value, const double *input_scale)
+/* Worst violation of the plain blocks, relative to each block's input scale.
+   value is in cone coordinates: the scaled cone diag(d) K holds u when u ./ d
+   lies in K, and its dual holds u when d .* u lies in K*. */
+static double
+worst_cone_violation(const cone_blocks_t *blocks, const double *value, const double *input_scale, bool dual)
 {
     double worst = 0.0;
     for (int block = 0; block < blocks->num_cones; ++block)
@@ -145,10 +146,9 @@ static double worst_dual_cone_violation(const cone_blocks_t *blocks, const doubl
         double scale = 0.0;
         for (int i = start; i < end; ++i)
             scale = fmax(scale, input_scale[i]);
-        double violation = dual_cone_violation(blocks->type[block],
-                                               value + start,
-                                               blocks->v_dim[block],
-                                               blocks->power_alpha ? blocks->power_alpha[block] : 0.0);
+        double alpha = blocks->power_alpha ? blocks->power_alpha[block] : 0.0;
+        double violation = dual ? dual_cone_violation(blocks->type[block], value + start, blocks->v_dim[block], alpha)
+                                : cone_violation(blocks->type[block], value + start, blocks->v_dim[block], alpha);
         double ratio = violation == 0.0 ? 0.0 : violation / scale;
         worst = isnan(ratio) ? INFINITY : fmax(worst, ratio);
     }
@@ -171,7 +171,7 @@ static bool dual_ray_in_dual_cones(pdhg_solver_state_t *state, bool conic_rows)
         double *rescaling = copy_to_host(state->affine_cones.coordinate_rescaling, m);
         for (int i = 0; i < m; ++i)
             value[i] *= rescaling[i];
-        worst = worst_dual_cone_violation(&state->affine_cones.plain_blocks, value, rescaling);
+        worst = worst_cone_violation(&state->affine_cones.plain_blocks, value, rescaling, true);
         free(value);
         free(rescaling);
     }
@@ -200,14 +200,63 @@ static bool dual_ray_in_dual_cones(pdhg_solver_state_t *state, bool conic_rows)
                 value[i] = -value[i] - scaled_product;
                 scale[i] = fabs(scaled_product);
             }
-            worst = fmax(worst, worst_dual_cone_violation(&state->cones.plain_blocks, value, scale));
+            worst = fmax(worst, worst_cone_violation(&state->cones.plain_blocks, value, scale, true));
             free(scale);
             free(rescaling);
             free(value);
         }
     }
     pdhcg_all_reduce_scalar(state->grid_context, &worst, PDHCG_OP_MAX, PDHCG_SCOPE_GLOBAL, false);
-    return worst <= DUAL_CONE_TOLERANCE;
+    return worst <= CONE_CHECK_TOLERANCE;
+}
+
+/* Likewise for the primal ray: d must lie in rec(C), and the residual of Ad
+   bounds its distance to rec(D) only while Pi(Ad) itself lies in rec(D). */
+static bool primal_ray_in_cones(pdhg_solver_state_t *state, bool conic_rows, double ray_scale)
+{
+    if (!conic_rows && !state->has_variable_cones)
+        return true;
+    double worst = 0.0;
+    if (state->has_variable_cones && state->cones.plain_blocks.num_cones > 0)
+    {
+        /* d was projected at unit inf-norm, then divided by ray_scale. */
+        int n = state->num_variables;
+        double *value = copy_to_host(state->delta_primal_solution, n);
+        double *scale = copy_to_host(state->variable_rescaling, n);
+        for (int i = 0; i < n; ++i)
+        {
+            value[i] *= ray_scale / scale[i];
+            scale[i] = 1.0 / scale[i];
+        }
+        worst = worst_cone_violation(&state->cones.plain_blocks, value, scale, false);
+        free(value);
+        free(scale);
+    }
+    if (conic_rows)
+    {
+        /* The residual overwrote Pi(Ad): project Ad again. */
+        int m = state->num_constraints;
+        DEVICE_CHECK(pdhcg_device_copy(
+            state->primal_slack, state->primal_product, m * sizeof(double), PDHCG_COPY_DEVICE_TO_DEVICE));
+        project_row_recession(state, state->primal_slack);
+        if (state->affine_cones.plain_blocks.num_cones > 0)
+        {
+            double *value = copy_to_host(state->primal_slack, m);
+            double *scale = copy_to_host(state->primal_product, m);
+            double *rescaling = copy_to_host(state->affine_cones.coordinate_rescaling, m);
+            for (int i = 0; i < m; ++i)
+            {
+                value[i] /= rescaling[i];
+                scale[i] = fabs(scale[i]) / rescaling[i];
+            }
+            worst = fmax(worst, worst_cone_violation(&state->affine_cones.plain_blocks, value, scale, false));
+            free(value);
+            free(scale);
+            free(rescaling);
+        }
+    }
+    pdhcg_all_reduce_scalar(state->grid_context, &worst, PDHCG_OP_MAX, PDHCG_SCOPE_GLOBAL, false);
+    return worst <= CONE_CHECK_TOLERANCE;
 }
 
 termination_reason_t check_infeasibility_criteria(const pdhg_solver_state_t *state, double tolerance)
@@ -380,10 +429,14 @@ static void evaluate_candidates(pdhg_solver_state_t *state, double tolerance)
         state->dual_ray_objective = 0.0;
     }
 
-    /* The collectives inside run on every rank: the reduced test is global. */
+    /* The collectives inside run on every rank: the reduced tests are global. */
     if (certificate_meets_tolerance(state->max_dual_ray_infeasibility, state->dual_ray_objective, tolerance) &&
         !dual_ray_in_dual_cones(state, conic_rows))
         state->max_dual_ray_infeasibility = INFINITY;
+    if (certificate_meets_tolerance(
+            state->max_primal_ray_infeasibility, -state->primal_ray_linear_objective, tolerance) &&
+        !primal_ray_in_cones(state, conic_rows, primal_ray_inf_norm))
+        state->max_primal_ray_infeasibility = INFINITY;
 }
 
 static double certificate_ratio(double residual, double objective)

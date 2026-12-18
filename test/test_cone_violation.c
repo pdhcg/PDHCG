@@ -60,12 +60,25 @@ static void check_known_points(void)
     double b = 0.17435906544393281, issue[] = {-1, b, 0};
     check_near(dual_cone_violation(CONE_EXPONENTIAL, issue, 1, 0), exp(-b - 1.0), "issue #20 ray is outside EXP*");
 
+    /* The same point measured against K, not K*: the dual flag matters. */
+    check_near(cone_violation(CONE_EXPONENTIAL, issue, 1, 0), b * exp(-1.0 / b), "issue #20 ray is nearer EXP");
+    double exp_primal[] = {1, 1, exp(1.0)}, exp_primal_face[] = {-1, 0, 2}, exp_out[] = {1, 0, 0};
+    double power_primal[] = {1, 4, 2}, power_dual_only[] = {0.5, 0.5, 1};
+    check(cone_violation(CONE_EXPONENTIAL, exp_primal, 1, 0) == 0, "EXP boundary point is in K");
+    check(cone_violation(CONE_EXPONENTIAL, exp_primal_face, 1, 0) == 0, "EXP face y = 0 is in K");
+    check_near(cone_violation(CONE_EXPONENTIAL, exp_out, 1, 0), 1.0, "EXP repair moves x onto the face");
+    check(cone_violation(CONE_POWER, power_primal, 1, 0.5) == 0, "POWER boundary point is in K");
+    check(dual_cone_violation(CONE_POWER, power_dual_only, 1, 0.5) == 0, "POWER* holds a point K does not");
+    check_near(cone_violation(CONE_POWER, power_dual_only, 1, 0.5), 0.5, "POWER repair clips |z|");
+
     double nan_point[] = {NAN, 0, 1};
     check(isinf(dual_cone_violation(CONE_EXPONENTIAL, nan_point, 1, 0)), "non-finite input is a violation");
-    check(isnan(dual_cone_violation(CONE_PSD, soc, 2, 0)), "PSD has no closed-form check");
+    check(isnan(dual_cone_violation(CONE_PSD, soc, 2, 0)) && isnan(cone_violation(CONE_PSD, soc, 2, 0)),
+          "PSD has no closed-form check");
 }
 
-/* Random members of K* have zero violation; the measure is positively homogeneous. */
+/* Random members of K and K* have zero violation; both measures are positively
+   homogeneous, and agree on the self-dual second-order cones. */
 static void check_random_points(void)
 {
     srand(20);
@@ -83,6 +96,12 @@ static void check_random_points(void)
         check(dual_cone_violation(CONE_EXPONENTIAL, exp_point, 1, 0) == 0, "random EXP* member");
         check(dual_cone_violation(CONE_POWER, power, 1, alpha) <= 1e-15, "random POWER* member");
 
+        double ey = fabs(v[1]) + 0.1, exp_primal[] = {v[0], ey, ey * exp(v[0] / ey) + slack};
+        double primal_bound = pow(x, alpha) * pow(y, 1.0 - alpha);
+        double power_primal[] = {x, y, copysign(primal_bound * (1.0 - slack / 2.0), v[2])};
+        check(cone_violation(CONE_EXPONENTIAL, exp_primal, 1, 0) == 0, "random EXP member");
+        check(cone_violation(CONE_POWER, power_primal, 1, alpha) <= 1e-15, "random POWER member");
+
         double point[] = {uniform(), uniform(), uniform(), uniform()}, scaled[4], lambda = 1e3 * fabs(v[3]) + 1e-3;
         for (int i = 0; i < 4; ++i)
             scaled[i] = lambda * point[i];
@@ -92,7 +111,13 @@ static void check_random_points(void)
             int v_dim = t < 2 ? 2 : 1;
             check_near(dual_cone_violation(types[t], scaled, v_dim, alpha),
                        lambda * dual_cone_violation(types[t], point, v_dim, alpha),
+                       "dual violation is positively homogeneous");
+            check_near(cone_violation(types[t], scaled, v_dim, alpha),
+                       lambda * cone_violation(types[t], point, v_dim, alpha),
                        "violation is positively homogeneous");
+            if (t < 2)
+                check(cone_violation(types[t], point, v_dim, 0) == dual_cone_violation(types[t], point, v_dim, 0),
+                      "second-order cones are self-dual");
         }
     }
 }
