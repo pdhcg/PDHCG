@@ -480,6 +480,40 @@ static void initialize_cone_coordinate_type(pdhg_solver_state_t *state, const co
     free(type);
 }
 
+static void collect_plain_cone_blocks(cone_blocks_t *plain,
+                                      const cone_blocks_t *cones,
+                                      const double *lower,
+                                      const double *upper)
+{
+    memset(plain, 0, sizeof(*plain));
+    if (cones->num_cones == 0)
+        return;
+    size_t count = (size_t)cones->num_cones;
+    plain->start_idx = (int *)safe_malloc(count * sizeof(int));
+    plain->v_dim = (int *)safe_malloc(count * sizeof(int));
+    plain->type = (cone_type_t *)safe_malloc(count * sizeof(cone_type_t));
+    if (cones->power_alpha)
+        plain->power_alpha = (double *)safe_malloc(count * sizeof(double));
+    for (int cone = 0; cone < cones->num_cones; ++cone)
+    {
+        if (cones->type[cone] == CONE_PSD)
+            continue;
+        int start = cones->start_idx[cone];
+        int end = start + cone_block_length(cones, cone);
+        bool is_plain = true;
+        for (int slot = start; slot < end && is_plain; ++slot)
+            is_plain = !(cones->is_fixed && cones->is_fixed[slot]) && !isfinite(lower[slot]) && !isfinite(upper[slot]);
+        if (!is_plain)
+            continue;
+        int block = plain->num_cones++;
+        plain->start_idx[block] = start;
+        plain->v_dim[block] = cones->v_dim[cone];
+        plain->type[block] = cones->type[cone];
+        if (plain->power_alpha)
+            plain->power_alpha[block] = cones->power_alpha[cone];
+    }
+}
+
 static void initialize_cone_runtime(pdhg_solver_state_t *state, const qp_problem_t *working_problem)
 {
     memset(&state->cones, 0, sizeof(state->cones));
@@ -528,6 +562,15 @@ static void initialize_cone_runtime(pdhg_solver_state_t *state, const qp_problem
     pdhcg_device_initialize_cone_scaling_and_primal(state);
     initialize_cone_layout(
         &state->affine_cones, &working_problem->affine_cones, state->affine_cones.coordinate_rescaling);
+
+    collect_plain_cone_blocks(&state->cones.plain_blocks,
+                              &working_problem->cones,
+                              working_problem->variable_lower_bound,
+                              working_problem->variable_upper_bound);
+    collect_plain_cone_blocks(&state->affine_cones.plain_blocks,
+                              &working_problem->affine_cones,
+                              working_problem->constraint_lower_bound,
+                              working_problem->constraint_upper_bound);
 }
 
 pdhg_solver_state_t *initialize_solver_state(const pdhg_parameters_t *params,
@@ -1102,6 +1145,7 @@ void pdhg_solver_state_free(pdhg_solver_state_t *state)
         if (runtime->bb_primal_snapshot)
             DEVICE_CHECK(pdhcg_device_free(runtime->bb_primal_snapshot));
         free_psd_projection_runtime(runtime->psd);
+        cone_blocks_free(&runtime->plain_blocks);
     }
     free_split_cones(state);
 

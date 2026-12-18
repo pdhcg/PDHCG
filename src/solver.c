@@ -111,7 +111,7 @@ pdhcg_result_t *optimize(const pdhg_parameters_t *input_params, const qp_problem
         /* Conic residuals reuse the delta vectors; check the batch's fixed-point
            direction before evaluating ordinary optimality residuals. */
         if (state->total_count > 0)
-            compute_infeasibility_information(state);
+            compute_infeasibility_information(state, params->termination_criteria.eps_infeasible);
         compute_residual(state, params->optimality_norm);
         state->cumulative_time_sec = monotonic_time_seconds() - start_time;
 

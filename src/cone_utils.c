@@ -209,3 +209,47 @@ void cone_blocks_free(cone_blocks_t *blocks)
     free(blocks->is_fixed);
     memset(blocks, 0, sizeof(*blocks));
 }
+
+double dual_cone_violation(cone_type_t type, const double *u, int v_dim, double power_alpha)
+{
+    int length = cone_length(type, v_dim);
+    if (type == CONE_PSD || length < 0)
+        return NAN;
+    for (int i = 0; i < length; ++i)
+        if (!isfinite(u[i]))
+            return INFINITY;
+
+    if (type == CONE_STANDARD_SOC)
+    {
+        /* Self-dual. Raise z to ||(v, w)||. */
+        double norm = 0.0;
+        for (int i = 0; i <= v_dim; ++i)
+            norm = hypot(norm, u[i]);
+        return fmax(norm - u[v_dim + 1], 0.0);
+    }
+    if (type == CONE_ROTATED_SOC)
+    {
+        /* Self-dual. Shift s and t by the least sigma with 2(s+sigma)(t+sigma) >= ||v||^2. */
+        double s = u[v_dim], t = u[v_dim + 1], norm = 0.0;
+        for (int i = 0; i < v_dim; ++i)
+            norm = hypot(norm, u[i]);
+        return fmax(0.5 * (hypot(s - t, sqrt(2.0) * norm) - (s + t)), 0.0);
+    }
+    if (type == CONE_EXPONENTIAL)
+    {
+        /* K* = cl{(a, b, c): a < 0, -a exp(b/a) <= e c}. Move onto the face
+           {a = 0, b >= 0, c >= 0}, or for a < 0 raise c to the boundary. */
+        double a = u[0], b = u[1], c = u[2];
+        double face = fmax(fabs(a), fmax(fmax(-b, -c), 0.0));
+        if (!(a < 0.0))
+            return face;
+        return fmin(face, fmax(-a * exp(b / a - 1.0) - c, 0.0));
+    }
+    /* Power: K* = {(x/alpha)^alpha (y/(1-alpha))^(1-alpha) >= |z|, x, y >= 0}.
+       Clip x and y at zero, then |z| at the resulting bound. */
+    double x = fmax(u[0], 0.0), y = fmax(u[1], 0.0);
+    double bound = x > 0.0 && y > 0.0
+        ? exp(power_alpha * log(x / power_alpha) + (1.0 - power_alpha) * log(y / (1.0 - power_alpha)))
+        : 0.0;
+    return fmax(fmax(-u[0], -u[1]), fmax(fabs(u[2]) - bound, 0.0));
+}

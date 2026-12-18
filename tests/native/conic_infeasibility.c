@@ -129,7 +129,7 @@ evaluate(const problem_t *data, int scaling, const double *primal, const double 
     upload(state->delta_dual_solution, dy, problem->num_constraints);
     upload(state->pdhg_primal_solution, anchor, data->n);
     upload(state->dual_slack, sentinel, data->n);
-    compute_infeasibility_information(state);
+    compute_infeasibility_information(state, 1e-7);
     termination_reason_t actual = check_infeasibility_criteria(state, 1e-7);
     if (actual != expected)
         fprintf(stderr,
@@ -166,7 +166,7 @@ evaluate(const problem_t *data, int scaling, const double *primal, const double 
                problem->num_constraints);
         state->primal_ray_linear_objective = state->max_primal_ray_infeasibility = 0;
         state->dual_ray_objective = state->max_dual_ray_infeasibility = 0;
-        compute_infeasibility_information(state);
+        compute_infeasibility_information(state, 1e-7);
         CHECK(check_infeasibility_criteria(state, 1e-7) == expected);
         CHECK(pdhcg_device_copy(
                   after, state->dual_slack, (size_t)data->n * sizeof(double), PDHCG_COPY_DEVICE_TO_HOST) == 0);

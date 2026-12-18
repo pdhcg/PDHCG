@@ -306,7 +306,7 @@ static pdhcg_result_t *distributed_optimize_core(const pdhg_parameters_t *params
            directions before evaluating ordinary optimality residuals. */
         if (state->total_count > 0)
         {
-            compute_infeasibility_information(state);
+            compute_infeasibility_information(state, params->termination_criteria.eps_infeasible);
         }
         compute_residual(state, params->optimality_norm);
 

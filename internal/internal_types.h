@@ -142,6 +142,9 @@ typedef struct
     bool has_psd_cones;
     psd_projection_runtime_t *psd;
     distributed_cone_split_t *split;
+    /* Host copy of the local blocks with no fixed slot, no finite bound and a
+       closed-form dual (not PSD), so rec(C)* = C* can be checked analytically. */
+    cone_blocks_t plain_blocks;
 } cone_runtime_t;
 
 typedef enum
