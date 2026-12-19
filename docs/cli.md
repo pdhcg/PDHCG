@@ -8,7 +8,9 @@ mkdir -p output
 ```
 
 The first argument is an MPS, QPS, or CBF file; gzip-compressed variants are also
-accepted. The second is an existing output directory.
+accepted. MPS and QPS files may use free or fixed format, and the format is detected
+automatically, so fixed-format names may contain spaces. The second argument is an
+existing output directory.
 
 For `problem.qps`, the output files are:
 

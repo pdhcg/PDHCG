@@ -21,6 +21,7 @@ limitations under the License.
 #include "utils.h"
 #include <limits.h>
 #include <math.h>
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -150,6 +151,38 @@ static int namemap_put(NameMap *map, const char *name)
     return map->slots[i].index;
 }
 
+/* Messages of one reading attempt; only the attempt whose result is used prints them. */
+typedef struct
+{
+    char *text;
+    size_t length;
+    size_t capacity;
+} MpsLog;
+
+static void mps_log(MpsLog *log, const char *format, ...)
+{
+    va_list args;
+    va_start(args, format);
+    va_list measure;
+    va_copy(measure, args);
+    int needed = vsnprintf(NULL, 0, format, measure);
+    va_end(measure);
+    if (needed > 0)
+    {
+        if (log->length + (size_t)needed + 1 > log->capacity)
+        {
+            size_t capacity = log->capacity == 0 ? 256 : log->capacity;
+            while (log->length + (size_t)needed + 1 > capacity)
+                capacity *= 2;
+            log->text = safe_realloc(log->text, capacity);
+            log->capacity = capacity;
+        }
+        vsnprintf(log->text + log->length, (size_t)needed + 1, format, args);
+        log->length += (size_t)needed;
+    }
+    va_end(args);
+}
+
 typedef struct
 {
     bool is_gz;
@@ -162,6 +195,7 @@ typedef struct
     char *buffer;
     char *current_pos;
     char *end_pos;
+    bool line_too_long;
 } FastLineReader;
 
 static FastLineReader *fast_reader_open(const char *filename)
@@ -266,7 +300,7 @@ static char *fast_reader_gets(FastLineReader *reader, char *line_buf, int line_b
 
         if (len + bytes_to_copy >= line_buf_size)
         {
-            fprintf(stderr, "Error: Line too long to fit in buffer.\n");
+            reader->line_too_long = true;
             return NULL;
         }
 
@@ -308,6 +342,17 @@ typedef struct
     size_t capacity;
 } QcEntries;
 
+/* Free format is read strictly first. A fixed-format file with spaces in its names splits into the
+   wrong fields, which shows up as a field count, number or name that no free-format line has; such a
+   mismatch stops the strict reading, and the file is read again by column positions. If that fails
+   too, the lenient free reading of earlier versions decides, so no file that read before fails now. */
+typedef enum
+{
+    MPS_FREE_STRICT,
+    MPS_FIXED,
+    MPS_FREE_LENIENT
+} MpsReadMode;
+
 typedef struct
 {
 
@@ -315,8 +360,14 @@ typedef struct
     FILE *file;
     bool is_gzipped;
 
+    MpsReadMode mode;
+    bool format_mismatch;
+    MpsLog *log;
+
     NameMap row_map;
     NameMap col_map;
+    /* N rows after the objective; lines may refer to them, and they are ignored. */
+    NameMap free_rows;
 
     CooMatrix coo_matrix;
     CooMatrix coo_matrix_q;
@@ -426,19 +477,6 @@ static bool ensure_column_capacity(MpsParserState *state)
     return true;
 }
 
-static void free_parser_state(MpsParserState *state);
-static int finalize_rows(MpsParserState *state);
-static int parse_rows_section(MpsParserState *state, char **tokens, int n_tokens);
-static int parse_columns_section(MpsParserState *state, char **tokens, int n_tokens);
-static int add_column_entries(MpsParserState *state, int col_idx, char **tokens, int pair_start_index, int n_tokens);
-static int parse_rhs_section(MpsParserState *state, char **tokens, int n_tokens);
-static int parse_ranges_section(MpsParserState *state, char **tokens, int n_tokens);
-static int parse_bounds_section(MpsParserState *state, char **tokens, int n_tokens);
-static int parse_quadobj_section(MpsParserState *state, char **tokens, int n_tokens, bool fill_sym);
-static int open_qcmatrix_row(MpsParserState *state, const char *row_name);
-static int parse_qcmatrix_section(MpsParserState *state, char **tokens, int n_tokens);
-static int coo_to_csr_component(CsrComponent *csr, CooMatrix *coo, size_t num_constraints);
-static int build_quadratic_constraints(qp_problem_t *prob, const MpsParserState *state);
 typedef enum
 {
     SEC_NONE,
@@ -455,6 +493,143 @@ typedef enum
     SEC_QMATRIX,
     SEC_QCMATRIX
 } MpsSection;
+
+/* Records a line that the current mode cannot read; returns whether reading stops. */
+static bool format_mismatch(MpsParserState *state)
+{
+    if (state->mode == MPS_FREE_LENIENT)
+        return false;
+    state->format_mismatch = true;
+    return true;
+}
+
+static int read_value(MpsParserState *state, const char *token, double *value)
+{
+    char *end = NULL;
+    *value = pdhcg_parse_double(token, &end);
+    if ((end == token || *end != '\0') && format_mismatch(state))
+        return -1;
+    return 0;
+}
+
+static bool is_objective_row(const MpsParserState *state, const char *name)
+{
+    return state->objective_row_name && strcmp(name, state->objective_row_name) == 0;
+}
+
+/* A row name that is neither a constraint nor the objective must be a free row. */
+static int check_unknown_row(MpsParserState *state, const char *name)
+{
+    if (namemap_get(&state->free_rows, name) == -1 && format_mismatch(state))
+        return -1;
+    return 0;
+}
+
+static bool section_has_fixed_fields(MpsSection section)
+{
+    return section == SEC_ROWS || section == SEC_COLUMNS || section == SEC_RHS || section == SEC_RANGES ||
+        section == SEC_BOUNDS || section == SEC_QUADOBJ || section == SEC_QMATRIX || section == SEC_QCMATRIX;
+}
+
+/* Fixed-format fields, zero-based: 1 = [1, 3), 2 = [4, 12), 3 = [14, 22), 4 = [24, 36), 5 = [39, 47)
+   and 6 = [49, 61). Names may contain spaces, so the columns between name fields must be blank.
+   Numbers that run past their field, as some writers produce, are kept whole: up to field 5, or to
+   the end of the line where a section has no field 5. Returns the number of tokens in the order the
+   free-format handlers expect, or -1 if the line does not fit the layout. */
+static int split_fixed_fields(const char *line, MpsSection section, char *buffer, char *tokens[6])
+{
+    static const size_t field_begin[6] = {1, 4, 14, 24, 39, 49};
+    static const size_t blank_columns[] = {0, 3, 12, 13, 22, 23, 47, 48};
+    bool has_field_five = section == SEC_COLUMNS || section == SEC_RHS || section == SEC_RANGES;
+    const size_t field_end[6] = {3, 12, 22, has_field_five ? 39 : SIZE_MAX, 47, SIZE_MAX};
+    size_t num_blank_columns = has_field_five ? 8 : 6;
+
+    size_t length = strcspn(line, "\r\n");
+    if (memchr(line, '\t', length))
+        return -1;
+    for (size_t i = 0; i < num_blank_columns; ++i)
+    {
+        if (blank_columns[i] < length && line[blank_columns[i]] != ' ')
+            return -1;
+    }
+
+    char *fields[6];
+    char *out = buffer;
+    for (int f = 0; f < 6; ++f)
+    {
+        size_t lo = field_begin[f] < length ? field_begin[f] : length;
+        size_t hi = field_end[f] < length ? field_end[f] : length;
+        if (!has_field_five && f > 3)
+            lo = hi = length;
+        while (lo < hi && line[lo] == ' ')
+            lo++;
+        while (hi > lo && line[hi - 1] == ' ')
+            hi--;
+        memcpy(out, line + lo, hi - lo);
+        out[hi - lo] = '\0';
+        fields[f] = out;
+        out += hi - lo + 1;
+    }
+
+    int n = 0;
+    switch (section)
+    {
+        case SEC_ROWS:
+            tokens[n++] = fields[0];
+            tokens[n++] = fields[1];
+            break;
+        case SEC_COLUMNS:
+            /* Writers put 'MARKER' in field 3 or 4 and its keyword in a later field. */
+            for (int f = 2; f < 4 && n == 0; ++f)
+            {
+                if (strcmp(fields[f], "'MARKER'") != 0)
+                    continue;
+                tokens[n++] = fields[1];
+                tokens[n++] = fields[f];
+                for (int g = f + 1; g < 6 && n == 2; ++g)
+                {
+                    if (fields[g][0] != '\0')
+                        tokens[n++] = fields[g];
+                }
+            }
+            if (n > 0)
+                break;
+            /* A blank name continues the previous column, as an even count does in free format. */
+            for (int f = fields[1][0] == '\0' ? 2 : 1; f < 6; ++f)
+                tokens[n++] = fields[f];
+            break;
+        case SEC_RHS:
+        case SEC_RANGES:
+            for (int f = 1; f < 6; ++f)
+                tokens[n++] = fields[f];
+            break;
+        case SEC_BOUNDS:
+            for (int f = 0; f < 4; ++f)
+                tokens[n++] = fields[f];
+            break;
+        default:
+            for (int f = 1; f < 4; ++f)
+                tokens[n++] = fields[f];
+            break;
+    }
+    while (n > 0 && tokens[n - 1][0] == '\0')
+        n--;
+    return n;
+}
+
+static void free_parser_state(MpsParserState *state);
+static int finalize_rows(MpsParserState *state);
+static int parse_rows_section(MpsParserState *state, char **tokens, int n_tokens);
+static int parse_columns_section(MpsParserState *state, char **tokens, int n_tokens);
+static int add_column_entries(MpsParserState *state, int col_idx, char **tokens, int pair_start_index, int n_tokens);
+static int parse_rhs_section(MpsParserState *state, char **tokens, int n_tokens);
+static int parse_ranges_section(MpsParserState *state, char **tokens, int n_tokens);
+static int parse_bounds_section(MpsParserState *state, char **tokens, int n_tokens);
+static int parse_quadobj_section(MpsParserState *state, char **tokens, int n_tokens, bool fill_sym);
+static int open_qcmatrix_row(MpsParserState *state, const char *row_name);
+static int parse_qcmatrix_section(MpsParserState *state, char **tokens, int n_tokens);
+static int coo_to_csr_component(CsrComponent *csr, CooMatrix *coo, size_t num_constraints);
+static int build_quadratic_constraints(qp_problem_t *prob, const MpsParserState *state);
 
 static bool standalone_section_from_name(const char *name, MpsSection *section)
 {
@@ -509,95 +684,148 @@ static bool standalone_section_from_name(const char *name, MpsSection *section)
     return false;
 }
 
-qp_problem_t *read_mps_file(const char *filename)
+static qp_problem_t *read_mps_with_mode(const char *filename, MpsReadMode mode, MpsLog *log, bool *mismatch)
 {
     MpsParserState state = {0};
     state.qc_current = -1;
+    state.mode = mode;
+    state.log = log;
     MpsSection current_section = SEC_NONE;
     bool rows_finalized = false;
 
     FastLineReader *reader = fast_reader_open(filename);
     if (!reader)
     {
-        fprintf(stderr, "ERROR: Could not open file %s\n", filename);
+        mps_log(log, "ERROR: Could not open file %s\n", filename);
         return NULL;
     }
 
     namemap_init(&state.row_map, 1024);
     namemap_init(&state.col_map, 1024);
+    namemap_init(&state.free_rows, 16);
 
     char line[4096];
-    while (fast_reader_gets(reader, line, sizeof(line)))
+    char field_buffer[sizeof(line) + 8];
+    while (!state.error_flag)
     {
-        if (state.error_flag)
+        if (!fast_reader_gets(reader, line, sizeof(line)))
+        {
+            if (reader->line_too_long)
+            {
+                mps_log(log, "ERROR: Line too long to fit in buffer.\n");
+                state.error_flag = 1;
+            }
             break;
+        }
 
         if (line[0] == '*' || line[0] == '\n' || line[0] == '\r')
             continue;
 
-        /* Split in place like strtok_r, which is slow enough to show up in large files. */
         char *tokens[6] = {NULL};
         int n_tokens = 0;
-        char *cursor = line;
-        while (n_tokens < 6)
+        /* Fixed-format section headers start in column 1 and are split like free format. */
+        bool fixed_fields =
+            mode == MPS_FIXED && (line[0] == ' ' || line[0] == '\t') && section_has_fixed_fields(current_section);
+        if (fixed_fields)
         {
-            while (*cursor == ' ' || *cursor == '\t' || *cursor == '\n' || *cursor == '\r')
-                cursor++;
-            if (*cursor == '\0')
+            n_tokens = split_fixed_fields(line, current_section, field_buffer, tokens);
+            if (n_tokens < 0)
+            {
+                format_mismatch(&state);
+                state.error_flag = 1;
                 break;
-            tokens[n_tokens++] = cursor;
-            while (*cursor != '\0' && *cursor != ' ' && *cursor != '\t' && *cursor != '\n' && *cursor != '\r')
-                cursor++;
-            if (*cursor == '\0')
-                break;
-            *cursor++ = '\0';
+            }
+        }
+        else
+        {
+            if (mode == MPS_FIXED)
+                memcpy(field_buffer, line, strlen(line) + 1);
+
+            /* Split in place like strtok_r, which is slow enough to show up in large files. */
+            char *cursor = line;
+            while (n_tokens < 6)
+            {
+                while (*cursor == ' ' || *cursor == '\t' || *cursor == '\n' || *cursor == '\r')
+                    cursor++;
+                if (*cursor == '\0')
+                    break;
+                tokens[n_tokens++] = cursor;
+                while (*cursor != '\0' && *cursor != ' ' && *cursor != '\t' && *cursor != '\n' && *cursor != '\r')
+                    cursor++;
+                if (*cursor == '\0')
+                    break;
+                *cursor++ = '\0';
+            }
         }
         if (n_tokens == 0)
             continue;
 
-        bool inline_objsense =
-            n_tokens == 2 && (strcmp(tokens[0], "OBJSENSE") == 0 || strcmp(tokens[0], "OBJSENS") == 0);
-        MpsSection next_section = SEC_NONE;
-        bool standalone_section = n_tokens == 1 && standalone_section_from_name(tokens[0], &next_section);
-        if (standalone_section || inline_objsense)
+        if (!fixed_fields)
         {
-            if (inline_objsense)
-                next_section = SEC_OBJSENSE;
-
-            if (next_section == SEC_UNSUPPORTED)
+            bool inline_objsense =
+                n_tokens == 2 && (strcmp(tokens[0], "OBJSENSE") == 0 || strcmp(tokens[0], "OBJSENS") == 0);
+            MpsSection next_section = SEC_NONE;
+            bool standalone_section = n_tokens == 1 && standalone_section_from_name(tokens[0], &next_section);
+            if (standalone_section || inline_objsense)
             {
-                fprintf(stderr, "ERROR: Unsupported MPS section '%s'.\n", tokens[0]);
+                if (inline_objsense)
+                    next_section = SEC_OBJSENSE;
+
+                if (next_section == SEC_UNSUPPORTED)
+                {
+                    mps_log(log, "ERROR: Unsupported MPS section '%s'.\n", tokens[0]);
+                    state.error_flag = 1;
+                    break;
+                }
+
+                if (current_section == SEC_ROWS && next_section != SEC_ROWS && !rows_finalized)
+                {
+                    if (finalize_rows(&state) != 0)
+                        state.error_flag = 1;
+                    rows_finalized = true;
+                }
+
+                current_section = next_section;
+                if (current_section == SEC_ENDATA)
+                    break;
+                if (inline_objsense)
+                    state.is_maximize = strcmp(tokens[1], "MAX") == 0 || strcmp(tokens[1], "MAXIMIZE") == 0;
+                continue;
+            }
+
+            if (strcmp(tokens[0], "QCMATRIX") == 0 && (n_tokens == 2 || (mode == MPS_FIXED && n_tokens > 2)))
+            {
+                const char *row_name = tokens[1];
+                if (mode == MPS_FIXED)
+                {
+                    /* A fixed-format row name may contain spaces: take the rest of the line. */
+                    char *name = strstr(field_buffer, "QCMATRIX") + strlen("QCMATRIX");
+                    while (*name == ' ' || *name == '\t')
+                        name++;
+                    name[strcspn(name, "\r\n")] = '\0';
+                    for (size_t end = strlen(name); end > 0 && (name[end - 1] == ' ' || name[end - 1] == '\t');)
+                        name[--end] = '\0';
+                    row_name = name;
+                }
+                if (current_section == SEC_ROWS && !rows_finalized)
+                {
+                    if (finalize_rows(&state) != 0)
+                        state.error_flag = 1;
+                    rows_finalized = true;
+                }
+                current_section = SEC_QCMATRIX;
+                if (open_qcmatrix_row(&state, row_name) != 0)
+                    state.error_flag = 1;
+                continue;
+            }
+
+            /* No free-format data line has six fields; a name with a space adds one. */
+            if (mode == MPS_FREE_STRICT && n_tokens == 6 && section_has_fixed_fields(current_section) &&
+                format_mismatch(&state))
+            {
                 state.error_flag = 1;
                 break;
             }
-
-            if (current_section == SEC_ROWS && next_section != SEC_ROWS && !rows_finalized)
-            {
-                if (finalize_rows(&state) != 0)
-                    state.error_flag = 1;
-                rows_finalized = true;
-            }
-
-            current_section = next_section;
-            if (current_section == SEC_ENDATA)
-                break;
-            if (inline_objsense)
-                state.is_maximize = strcmp(tokens[1], "MAX") == 0 || strcmp(tokens[1], "MAXIMIZE") == 0;
-            continue;
-        }
-
-        if (n_tokens == 2 && strcmp(tokens[0], "QCMATRIX") == 0)
-        {
-            if (current_section == SEC_ROWS && !rows_finalized)
-            {
-                if (finalize_rows(&state) != 0)
-                    state.error_flag = 1;
-                rows_finalized = true;
-            }
-            current_section = SEC_QCMATRIX;
-            if (open_qcmatrix_row(&state, tokens[1]) != 0)
-                state.error_flag = 1;
-            continue;
         }
 
         switch (current_section)
@@ -658,7 +886,8 @@ qp_problem_t *read_mps_file(const char *filename)
 
     if (state.error_flag)
     {
-        fprintf(stderr, "ERROR: Failed to parse MPS file.\n");
+        mps_log(log, "ERROR: Failed to parse MPS file.\n");
+        *mismatch = state.format_mismatch;
         free_parser_state(&state);
         return NULL;
     }
@@ -720,7 +949,7 @@ qp_problem_t *read_mps_file(const char *filename)
 
     if (coo_to_csr_component(prob->constraint_matrix, &state.coo_matrix, prob->num_constraints) != 0)
     {
-        fprintf(stderr, "ERROR: Failed to convert COO Constraint matrix to CSR format.\n");
+        mps_log(log, "ERROR: Failed to convert COO Constraint matrix to CSR format.\n");
         qp_problem_free(prob);
         free_parser_state(&state);
         return NULL;
@@ -734,7 +963,7 @@ qp_problem_t *read_mps_file(const char *filename)
 
     if (coo_to_csr_component(prob->objective_sparse_matrix, &state.coo_matrix_q, prob->num_variables) != 0)
     {
-        fprintf(stderr, "ERROR: Failed to convert COO Objective matrix to CSR format.\n");
+        mps_log(log, "ERROR: Failed to convert COO Objective matrix to CSR format.\n");
         qp_problem_free(prob);
         free_parser_state(&state);
         return NULL;
@@ -757,8 +986,33 @@ qp_problem_t *read_mps_file(const char *filename)
     return prob;
 }
 
+qp_problem_t *read_mps_file(const char *filename)
+{
+    static const MpsReadMode modes[] = {MPS_FREE_STRICT, MPS_FIXED, MPS_FREE_LENIENT};
+    for (size_t i = 0; i < sizeof(modes) / sizeof(modes[0]); ++i)
+    {
+        MpsLog log = {0};
+        bool mismatch = false;
+        qp_problem_t *prob = read_mps_with_mode(filename, modes[i], &log, &mismatch);
+        /* Strict free reading fails for good on anything but a format mismatch. */
+        bool final = prob || (modes[i] == MPS_FREE_STRICT && !mismatch) || modes[i] == MPS_FREE_LENIENT;
+        if (final && log.text)
+            fputs(log.text, stderr);
+        free(log.text);
+        if (final)
+            return prob;
+    }
+    return NULL;
+}
+
 static int parse_rows_section(MpsParserState *state, char **tokens, int n_tokens)
 {
+    char type = n_tokens > 0 ? tokens[0][0] : '\0';
+    if (n_tokens != 2 || (type != 'N' && type != 'E' && type != 'L' && type != 'G') || tokens[0][1] != '\0')
+    {
+        if (format_mismatch(state))
+            return -1;
+    }
     if (n_tokens < 2)
         return 0;
 
@@ -793,7 +1047,7 @@ static int finalize_rows(MpsParserState *state)
     }
 
     if (obj_idx == -1 && state->num_buffered_rows > 0)
-        fprintf(stderr, "Warning: MPS file has no objective row; using a zero objective.\n");
+        mps_log(state->log, "Warning: MPS file has no objective row; using a zero objective.\n");
 
     if (obj_idx != -1)
     {
@@ -808,6 +1062,8 @@ static int finalize_rows(MpsParserState *state)
             continue;
 
         char type = state->buffered_rows[i].type;
+        if (type == 'N')
+            namemap_put(&state->free_rows, state->buffered_rows[i].name);
         if (type == 'E' || type == 'L' || type == 'G')
         {
             size_t current_size = state->row_map.size;
@@ -853,7 +1109,7 @@ static int finalize_rows(MpsParserState *state)
 static int parse_columns_section(MpsParserState *state, char **tokens, int n_tokens)
 {
     if (n_tokens < 2)
-        return 0;
+        return format_mismatch(state) ? -1 : 0;
 
     if (n_tokens >= 2 && (strcmp(tokens[1], "'MARKER'") == 0 || strcmp(tokens[1], "MARKER") == 0))
     {
@@ -890,7 +1146,8 @@ static int parse_columns_section(MpsParserState *state, char **tokens, int n_tok
     {
         if (!state->current_col_name)
         {
-            fprintf(stderr, "ERROR: Column data found before any column name was defined.\n");
+            if (!format_mismatch(state))
+                mps_log(state->log, "ERROR: Column data found before any column name was defined.\n");
             return -1;
         }
         col_name = state->current_col_name;
@@ -915,9 +1172,11 @@ static int add_column_entries(MpsParserState *state, int col_idx, char **tokens,
     for (int i = pair_start_index; i + 1 < n_tokens; i += 2)
     {
         const char *row_name = tokens[i];
-        double value = pdhcg_parse_double(tokens[i + 1], NULL);
+        double value;
+        if (read_value(state, tokens[i + 1], &value) != 0)
+            return -1;
 
-        if (state->objective_row_name && strcmp(row_name, state->objective_row_name) == 0)
+        if (is_objective_row(state, row_name))
         {
             state->objective_coeffs[col_idx] += value;
         }
@@ -931,18 +1190,26 @@ static int add_column_entries(MpsParserState *state, int col_idx, char **tokens,
                     return -1;
                 }
             }
+            else if (check_unknown_row(state, row_name) != 0)
+            {
+                return -1;
+            }
         }
     }
     return 0;
 }
 static int parse_quadobj_section(MpsParserState *state, char **tokens, int n_tokens, bool fill_sym)
 {
+    if (n_tokens != 3 && format_mismatch(state))
+        return -1;
     if (n_tokens < 3)
         return 0;
 
     const char *row_name1 = tokens[0];
     const char *row_name2 = tokens[1];
-    double value = pdhcg_parse_double(tokens[2], NULL);
+    double value;
+    if (read_value(state, tokens[2], &value) != 0)
+        return -1;
 
     if (value == 0.0)
         return 0;
@@ -951,7 +1218,9 @@ static int parse_quadobj_section(MpsParserState *state, char **tokens, int n_tok
     int col_idx2 = namemap_get(&state->col_map, row_name2);
     if (col_idx1 == -1 || col_idx2 == -1)
     {
-        fprintf(stderr,
+        if (format_mismatch(state))
+            return -1;
+        mps_log(state->log,
                 "Warning: Variable '%s' or '%s' not found in COLUMNS. Skipping "
                 "Q-entry.\n",
                 row_name1,
@@ -997,7 +1266,9 @@ static int open_qcmatrix_row(MpsParserState *state, const char *row_name)
     int row_idx = namemap_get(&state->row_map, row_name);
     if (row_idx == -1)
     {
-        fprintf(stderr, "Warning: QCMATRIX references unknown row '%s'. Skipping.\n", row_name);
+        if (check_unknown_row(state, row_name) != 0)
+            return -1;
+        mps_log(state->log, "Warning: QCMATRIX references unknown row '%s'. Skipping.\n", row_name);
         return 0;
     }
 
@@ -1024,6 +1295,8 @@ static int open_qcmatrix_row(MpsParserState *state, const char *row_name)
 
 static int parse_qcmatrix_section(MpsParserState *state, char **tokens, int n_tokens)
 {
+    if (n_tokens != 3 && format_mismatch(state))
+        return -1;
     if (n_tokens < 3)
         return 0;
     if (state->qc_current < 0 && !state->qc_current_is_obj)
@@ -1031,7 +1304,9 @@ static int parse_qcmatrix_section(MpsParserState *state, char **tokens, int n_to
 
     const char *col_name1 = tokens[0];
     const char *col_name2 = tokens[1];
-    double value = pdhcg_parse_double(tokens[2], NULL);
+    double value;
+    if (read_value(state, tokens[2], &value) != 0)
+        return -1;
     if (value == 0.0)
         return 0;
 
@@ -1039,7 +1314,9 @@ static int parse_qcmatrix_section(MpsParserState *state, char **tokens, int n_to
     int col_idx2 = namemap_get(&state->col_map, col_name2);
     if (col_idx1 == -1 || col_idx2 == -1)
     {
-        fprintf(stderr,
+        if (format_mismatch(state))
+            return -1;
+        mps_log(state->log,
                 "Warning: QCMATRIX references unknown variable '%s' or '%s'. "
                 "Skipping entry.\n",
                 col_name1,
@@ -1055,18 +1332,22 @@ static int parse_qcmatrix_section(MpsParserState *state, char **tokens, int n_to
 
 static int parse_rhs_section(MpsParserState *state, char **tokens, int n_tokens)
 {
+    /* Free format may leave out the set name; fixed format keeps its field, perhaps blank. */
     int start = 1;
-    if (n_tokens > 0 &&
-        ((state->objective_row_name && strcmp(tokens[0], state->objective_row_name) == 0) ||
-         namemap_get(&state->row_map, tokens[0]) != -1))
+    if (state->mode != MPS_FIXED && n_tokens > 0 &&
+        (is_objective_row(state, tokens[0]) || namemap_get(&state->row_map, tokens[0]) != -1))
         start = 0;
+    if ((n_tokens - start) % 2 != 0 && format_mismatch(state))
+        return -1;
 
     for (int i = start; i + 1 < n_tokens; i += 2)
     {
         const char *row_name = tokens[i];
-        double value = pdhcg_parse_double(tokens[i + 1], NULL);
+        double value;
+        if (read_value(state, tokens[i + 1], &value) != 0)
+            return -1;
 
-        if (state->objective_row_name && strcmp(row_name, state->objective_row_name) == 0)
+        if (is_objective_row(state, row_name))
         {
             state->objective_constant = -value;
         }
@@ -1086,6 +1367,10 @@ static int parse_rhs_section(MpsParserState *state, char **tokens, int n_tokens)
                     state->constraint_upper_bounds[row_idx] = value;
                 }
             }
+            else if (check_unknown_row(state, row_name) != 0)
+            {
+                return -1;
+            }
         }
     }
     return 0;
@@ -1093,14 +1378,20 @@ static int parse_rhs_section(MpsParserState *state, char **tokens, int n_tokens)
 
 static int parse_ranges_section(MpsParserState *state, char **tokens, int n_tokens)
 {
-    int start = n_tokens > 0 && namemap_get(&state->row_map, tokens[0]) != -1 ? 0 : 1;
+    int start = state->mode != MPS_FIXED && n_tokens > 0 && namemap_get(&state->row_map, tokens[0]) != -1 ? 0 : 1;
+    if ((n_tokens - start) % 2 != 0 && format_mismatch(state))
+        return -1;
 
     for (int i = start; i + 1 < n_tokens; i += 2)
     {
         const char *row_name = tokens[i];
-        double range_val = pdhcg_parse_double(tokens[i + 1], NULL);
+        double range_val;
+        if (read_value(state, tokens[i + 1], &range_val) != 0)
+            return -1;
         int row_idx = namemap_get(&state->row_map, row_name);
 
+        if (row_idx == -1 && !is_objective_row(state, row_name) && check_unknown_row(state, row_name) != 0)
+            return -1;
         if (row_idx != -1)
         {
             char type = state->constraint_types[row_idx];
@@ -1134,18 +1425,23 @@ static int parse_ranges_section(MpsParserState *state, char **tokens, int n_toke
 static int parse_bounds_section(MpsParserState *state, char **tokens, int n_tokens)
 {
     if (n_tokens < 2)
-        return 0;
+        return format_mismatch(state) ? -1 : 0;
 
     const char *bound_type = tokens[0];
-    int col_pos = namemap_get(&state->col_map, tokens[1]) != -1 ? 1 : 2;
+    /* Free format may leave out the set name; fixed format keeps its field, perhaps blank. */
+    int col_pos = state->mode != MPS_FIXED && namemap_get(&state->col_map, tokens[1]) != -1 ? 1 : 2;
+    if ((col_pos >= n_tokens || n_tokens > col_pos + 2) && format_mismatch(state))
+        return -1;
     if (col_pos >= n_tokens)
         return 0;
     const char *col_name = tokens[col_pos];
-    double value = (col_pos + 1 < n_tokens) ? pdhcg_parse_double(tokens[col_pos + 1], NULL) : 0.0;
+    double value = 0.0;
+    if (col_pos + 1 < n_tokens && read_value(state, tokens[col_pos + 1], &value) != 0)
+        return -1;
 
     int col_idx = namemap_get(&state->col_map, col_name);
     if (col_idx == -1)
-        return 0;
+        return format_mismatch(state) ? -1 : 0;
 
     /* Any explicit BOUNDS entry cancels the integer column's implicit [0, 1]. */
     state->col_binary_default[col_idx] = 0;
@@ -1246,7 +1542,7 @@ static int build_quadratic_constraints(qp_problem_t *prob, const MpsParserState 
         return 0;
     if (entries->nnz > INT_MAX)
     {
-        fprintf(stderr, "ERROR: QCMATRIX sections have more than %d entries.\n", INT_MAX);
+        mps_log(state->log, "ERROR: QCMATRIX sections have more than %d entries.\n", INT_MAX);
         return -1;
     }
     const int nnz = (int)entries->nnz;
@@ -1317,6 +1613,7 @@ static void free_parser_state(MpsParserState *state)
 
     namemap_free(&state->row_map);
     namemap_free(&state->col_map);
+    namemap_free(&state->free_rows);
 
     if (state->buffered_rows)
     {
