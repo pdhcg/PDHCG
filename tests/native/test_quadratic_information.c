@@ -69,6 +69,73 @@ static void check_information(const char *name, qp_problem_t *problem, double ex
     qp_problem_free(problem);
 }
 
+static void check_relative(const char *name, double actual, double expected, double tolerance)
+{
+    if (!isfinite(actual) || fabs(actual - expected) > tolerance * fabs(expected))
+    {
+        fprintf(stderr, "%s: got %.9g, expected %.9g\n", name, actual, expected);
+        ++failures;
+    }
+}
+
+/* scale * (I + 9/n * ones): eigenvalue 10 * scale along ones, scale elsewhere. */
+static void fill_spiked(double *matrix, int n, double scale)
+{
+    for (int i = 0; i < n; ++i)
+        for (int j = 0; j < n; ++j)
+            matrix[i * n + j] = scale * ((i == j ? 1.0 : 0.0) + 9.0 / n);
+}
+
+/* Power iterations must stop on a relative residual: with an absolute floor, a scaled matrix of norm
+   far below one passes the test at the first iterate and its norm is underestimated. */
+static void check_small_norm_estimates(void)
+{
+    enum
+    {
+        n = 8
+    };
+    const double q_scale = 1e-4;
+    const double a_scale = 1e-3;
+    double q_values[n * n];
+    double a_values[n * n];
+    double zero[n] = {0};
+    double con_lb[n];
+    double con_ub[n];
+    fill_spiked(q_values, n, q_scale);
+    fill_spiked(a_values, n, a_scale);
+    for (int i = 0; i < n; ++i)
+    {
+        con_lb[i] = -1.0;
+        con_ub[i] = 1.0;
+    }
+    matrix_desc_t Q = {.m = n, .n = n, .fmt = matrix_dense};
+    Q.data.dense.A = q_values;
+    matrix_desc_t A = {.m = n, .n = n, .fmt = matrix_dense};
+    A.data.dense.A = a_values;
+    qp_problem_t *problem =
+        create_qp_problem(zero, &Q, NULL, NULL, &A, con_lb, con_ub, NULL, NULL, NULL, 0, NULL, NULL, NULL, 0, NULL);
+
+    pdhg_parameters_t params;
+    set_default_parameters(&params);
+    params.verbose = 0;
+    params.l_inf_ruiz_iterations = 0;
+    params.curtis_reid_iterations = 0;
+    params.has_pock_chambolle_alpha = false;
+    params.bound_objective_rescaling = false;
+
+    qp_problem_t *device_state = convert_problem_to_device(problem, NULL);
+    pdhg_solver_state_t *state = initialize_solver_state(&params, problem, device_state, NULL);
+    free_device_problem(device_state);
+    initialize_step_size_and_primal_weight(state, &params);
+
+    check_relative("small-norm Q norm", state->quadratic_objective_term->norm, 10.0 * q_scale, 1e-3);
+    check_relative("small-norm Q minimum eigenvalue", state->quadratic_objective_term->nonconvexity, q_scale, 1e-3);
+    check_relative("small-norm A singular value", 0.998 / state->step_size, 10.0 * a_scale, 1e-3);
+
+    pdhg_solver_state_free(state);
+    qp_problem_free(problem);
+}
+
 int main(void)
 {
     static const int q_full_row[] = {0, 2, 4};
@@ -111,6 +178,8 @@ int main(void)
     matrix_desc_t D_twice_negative = D_negative;
     D_twice_negative.data.csr.vals = d_twice_negative_val;
     check_information("sparse plus low-rank", make_problem(&Q_diag, &R, &D_twice_negative), sqrt(5.0), -sqrt(5.0));
+
+    check_small_norm_estimates();
 
     printf("%s\n", failures == 0 ? "PASS" : "FAIL");
     return failures == 0 ? 0 : 1;
