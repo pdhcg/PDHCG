@@ -13,6 +13,7 @@ $Q+R^\top D R$ is positive semidefinite.
 
 Omitted variable bounds are $-\infty$ and $+\infty$.
 `Model.read_file(path)` reads MPS, QPS, or CBF files, including `.gz` files.
+MPS and QPS files may use free or fixed format; the format is detected automatically.
 
 ::: pdhcg.model.Model
     options:

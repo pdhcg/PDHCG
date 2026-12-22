@@ -1322,9 +1322,11 @@ pdhcg_result_t *create_result_from_state(pdhg_solver_state_t *state, const qp_pr
     return results;
 }
 
-static bool spectral_error_within_tolerance(double error, double estimate, double tolerance)
+/* Relative to the dominant eigenvalue: an absolute floor would accept the first iterate when the
+   scaled matrix has a small norm, and an underestimated norm makes the step sizes too large. */
+static bool spectral_error_within_tolerance(double error, double scale, double tolerance)
 {
-    return fabs(error) <= tolerance * fmax(1.0, fabs(estimate));
+    return fabs(error) <= tolerance * fabs(scale);
 }
 
 double estimate_quadratic_objective_norm(pdhcg_device_sparse_t sparse_handle,
@@ -1467,7 +1469,7 @@ double estimate_quadratic_objective_minimum_eigenvalue(pdhcg_device_sparse_t spa
         DEVICE_CHECK(pdhcg_device_nrm2(blas_handle, n, shifted_vector, 1, &local_residual_norm));
         double residual_norm_squared = local_residual_norm * local_residual_norm;
         pdhcg_all_reduce_scalar(grid_context, &residual_norm_squared, PDHCG_OP_SUM, PDHCG_SCOPE_ROW, false);
-        if (spectral_error_within_tolerance(sqrt(residual_norm_squared), mu, tolerance))
+        if (spectral_error_within_tolerance(sqrt(residual_norm_squared), fmax(shift, fabs(mu)), tolerance))
             break;
 
         DEVICE_CHECK(pdhcg_device_axpy(blas_handle, n, &mu, vector, 1, shifted_vector, 1));
