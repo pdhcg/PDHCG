@@ -19,7 +19,7 @@ limitations under the License.
 #include "cone_kernel_ops.h"
 #include "device_cones.h"
 #include "device_kernels.h"
-#include "device_linearized.h"
+#include "device_fused.h"
 #include "distributed_conic.h"
 #include "distributed_interface.h"
 #include "internal_types.h"
@@ -38,6 +38,26 @@ limitations under the License.
 #include <time.h>
 
 static const double SPECTRAL_ESTIMATE_STEP_SAFETY = 0.998;
+static const double SPLIT_STEP_SAFETY = 0.99;
+/* Golden-section search for delta (split_choose_delta). */
+static const double SPLIT_DELTA_BRACKET = 2.5;
+static const int SPLIT_DELTA_SEARCH_STEPS = 10;
+static const int SPLIT_SEARCH_POWER_STEPS = 100;
+/* Delta adaptation at restarts (split_adapt_delta). */
+static const double SPLIT_DELTA_SMOOTHING = 0.1;
+static const double SPLIT_DELTA_MAX_CHANGE = 1.2;
+static const double SPLIT_DELTA_RANGE = 4.0;
+/* Nonconvex Q (split_enter_smoothing, split_track_expansion). */
+static const double SPLIT_NONCONVEX_SHIFT = 1.1;
+static const double SPLIT_SMOOTHING_RATE = 0.05;
+static const int SPLIT_EXPANSION_PATIENCE = 3;
+static const double SPLIT_EXPANSION_BURST = 10.0;
+/* The lambda_min estimate comes from above; lower it by this many sv_tol ||Q||. */
+static const double SPLIT_MINORANT_MARGIN = 10.0;
+/* A diagonal G below this fraction of ||Q|| is rounding, and w is dropped. */
+static const double SPLIT_LIFT_TOLERANCE = 1e-9;
+
+static bool spectral_error_within_tolerance(double error, double scale, double tolerance);
 
 static double safeguarded_spectral_estimate(double estimate)
 {
@@ -47,14 +67,10 @@ static double safeguarded_spectral_estimate(double estimate)
 static double compute_primal_step_size(const pdhg_solver_state_t *state)
 {
     double step = state->step_size / state->primal_weight;
-    double inverse_step = state->primal_weight / state->step_size;
+    if (state->inner_solver->mode == INNER_SOLVER_SPLIT)
+        return step;
     if (state->quadratic_objective_term->nonconvexity < 0)
-    {
         step = fmax(step, -1.01 * state->quadratic_objective_term->nonconvexity) / 100;
-        inverse_step = 1.0 / step;
-    }
-    if (state->inner_solver->mode == INNER_SOLVER_LINEARIZED)
-        return 1.0 / (safeguarded_spectral_estimate(state->quadratic_objective_term->norm) + inverse_step);
     return step;
 }
 
@@ -593,43 +609,308 @@ void primal_BB_step_size_update(pdhg_solver_state_t *state, double step_size)
     state->inner_solver->total_count += inner_solver_iter;
 }
 
-static void linearized_quadratic_primal_update(pdhg_solver_state_t *state, double alpha)
+static void host_scalar_axpy(pdhg_solver_state_t *state, int n, double alpha, const double *x, double *y)
 {
-    /* S = L I - H cancels the quadratic prox Hessian, leaving one projected gradient step. */
-    update_obj_product(state, state->current_primal_solution);
-    bool store_candidate = state->is_this_major_iteration || state->has_variable_cones;
-    if (store_candidate)
+    pdhcg_device_pointer_mode_t prev_mode;
+    DEVICE_CHECK(pdhcg_device_get_pointer_mode(state->blas_handle, &prev_mode));
+    DEVICE_CHECK(pdhcg_device_set_pointer_mode(state->blas_handle, PDHCG_POINTER_HOST));
+    DEVICE_CHECK(pdhcg_device_axpy(state->blas_handle, n, &alpha, x, 1, y, 1));
+    DEVICE_CHECK(pdhcg_device_set_pointer_mode(state->blas_handle, prev_mode));
+}
+
+static void host_scalar_scal(pdhg_solver_state_t *state, int n, double alpha, double *x)
+{
+    pdhcg_device_pointer_mode_t prev_mode;
+    DEVICE_CHECK(pdhcg_device_get_pointer_mode(state->blas_handle, &prev_mode));
+    DEVICE_CHECK(pdhcg_device_set_pointer_mode(state->blas_handle, PDHCG_POINTER_HOST));
+    DEVICE_CHECK(pdhcg_device_scal(state->blas_handle, n, &alpha, x, 1));
+    DEVICE_CHECK(pdhcg_device_set_pointer_mode(state->blas_handle, prev_mode));
+}
+
+static double reduced_dot(pdhg_solver_state_t *state, const double *x, const double *y)
+{
+    double value = 0.0;
+    DEVICE_CHECK(pdhcg_device_dot(state->blas_handle, state->num_variables, x, 1, y, 1, &value));
+    pdhcg_all_reduce_scalar(state->grid_context, &value, PDHCG_OP_SUM, PDHCG_SCOPE_ROW, false);
+    return value;
+}
+
+/* G v = (Q - d I) v, or (Q - D) v for diagonal Q, left in primal_obj_product. */
+static void split_lifted_product(pdhg_solver_state_t *state, const double *v)
+{
+    split_context_t *split = state->inner_solver->split;
+    if (split->lifted_diagonal)
     {
-        pdhcg_device_primal_gradient_descent_kernel_major(state->dual_product,
-                                                          state->current_primal_solution,
-                                                          state->reflected_primal_solution,
-                                                          state->cones.coordinate_type,
-                                                          state->pdhg_primal_solution,
-                                                          state->objective_vector,
-                                                          state->quadratic_objective_term->primal_obj_product,
-                                                          state->variable_lower_bound,
-                                                          state->variable_upper_bound,
-                                                          alpha,
-                                                          state->num_variables);
+        pdhcg_device_element_wise_mul(
+            split->lifted_diagonal, v, state->quadratic_objective_term->primal_obj_product, state->num_variables);
+        return;
+    }
+    update_obj_product(state, (double *)v);
+    if (split->prox_scalar > 0.0)
+        host_scalar_axpy(
+            state, state->num_variables, -split->prox_scalar, v, state->quadratic_objective_term->primal_obj_product);
+}
+
+/* v' G v and (G v)' u. */
+static void split_lifted_forms(pdhg_solver_state_t *state, const double *v, const double *u, double *vGv, double *uGv)
+{
+    split_lifted_product(state, v);
+    const double *Gv = state->quadratic_objective_term->primal_obj_product;
+    *vGv = fabs(reduced_dot(state, v, Gv)); /* G may be indefinite */
+    if (uGv)
+        *uGv = reduced_dot(state, u, Gv);
+}
+
+/* lambda_max(delta G + A'A / delta) by power iteration, warm-started from the last call. The random vector in
+   effective_objective is added to the start: at a new delta the old iterate alone can sit on an eigenvector that is
+   no longer the top one and pass for converged. */
+static double split_joint_norm(pdhg_solver_state_t *state, double delta, int max_iterations, double tolerance)
+{
+    split_context_t *split = state->inner_solver->split;
+    int n = state->num_variables;
+    size_t bytes = (size_t)n * sizeof(double);
+    double *v = split->norm_vector;
+    double *image = split->delta_w;
+    double estimate = 0.0;
+    double floor_bound =
+        fmax(delta * split->lifted_norm, split->constraint_norm * split->constraint_norm / delta);
+    const double *start = split->effective_objective;
+    double warm_norm = sqrt(reduced_dot(state, v, v));
+    if (warm_norm > 0.0 && isfinite(warm_norm))
+        host_scalar_scal(state, n, sqrt(reduced_dot(state, start, start)) / warm_norm, v);
+    else
+        DEVICE_CHECK(pdhcg_device_zero(v, 0, bytes));
+    host_scalar_axpy(state, n, 1.0, start, v);
+    for (int iteration = 0; iteration < max_iterations; ++iteration)
+    {
+        double norm = sqrt(reduced_dot(state, v, v));
+        if (!(norm > 0.0) || !isfinite(norm))
+            break;
+        host_scalar_scal(state, n, 1.0 / norm, v);
+
+        pdhcg_spmv_execute(state->sparse_handle, state->spmv_ctx_A, &HOST_ONE, &HOST_ZERO, v, split->norm_dual);
+        pdhcg_all_reduce_array(
+            state->grid_context, split->norm_dual, state->num_constraints, PDHCG_OP_SUM, PDHCG_SCOPE_ROW, 0);
+        pdhcg_spmv_execute(state->sparse_handle, state->spmv_ctx_At, &HOST_ONE, &HOST_ZERO, split->norm_dual, image);
+        pdhcg_all_reduce_array(state->grid_context, image, n, PDHCG_OP_SUM, PDHCG_SCOPE_COL, 0);
+        host_scalar_scal(state, n, 1.0 / delta, image);
+        split_lifted_product(state, v);
+        host_scalar_axpy(state, n, delta, state->quadratic_objective_term->primal_obj_product, image);
+
+        estimate = reduced_dot(state, v, image);
+        if (!(estimate > 0.0) || !isfinite(estimate))
+            break;
+        host_scalar_axpy(state, n, -estimate, v, image);
+        double residual = sqrt(reduced_dot(state, image, image));
+        host_scalar_axpy(state, n, estimate, v, image);
+        DEVICE_CHECK(pdhcg_device_copy(v, image, bytes, PDHCG_COPY_DEVICE_TO_DEVICE));
+        if (spectral_error_within_tolerance(residual, estimate, tolerance))
+            break;
+    }
+    return estimate > 0.0 && isfinite(estimate) ? fmax(estimate, floor_bound) : estimate;
+}
+
+/* eta from the joint norm, or from the sum bound when the estimate failed or exceeds it. Returns the norm used. */
+static double split_set_step_size(pdhg_solver_state_t *state, double joint_norm)
+{
+    split_context_t *split = state->inner_solver->split;
+    double sum_bound = split->delta * split->lifted_norm +
+        split->constraint_norm * split->constraint_norm / split->delta;
+    if (!(joint_norm > 0.0) || !isfinite(joint_norm) || joint_norm > sum_bound)
+        joint_norm = sum_bound;
+    state->step_size = SPLIT_STEP_SAFETY / sqrt(joint_norm);
+    return joint_norm;
+}
+
+/* The delta that minimizes the joint norm and so allows the largest eta. The norm is convex in log delta, and its
+   minimizer is within a factor 2 of ||A|| / sqrt(||G||). */
+static void split_choose_delta(pdhg_solver_state_t *state, const pdhg_parameters_t *params)
+{
+    split_context_t *split = state->inner_solver->split;
+    double center = log(split->constraint_norm / sqrt(split->lifted_norm));
+    double lo = center - log(SPLIT_DELTA_BRACKET);
+    double hi = center + log(SPLIT_DELTA_BRACKET);
+    double ratio = (sqrt(5.0) - 1.0) / 2.0;
+    double search_tolerance = fmax(params->sv_tol, 1e-3);
+    double a = hi - ratio * (hi - lo);
+    double b = lo + ratio * (hi - lo);
+    double fa = split_joint_norm(state, exp(a), SPLIT_SEARCH_POWER_STEPS, search_tolerance);
+    double fb = split_joint_norm(state, exp(b), SPLIT_SEARCH_POWER_STEPS, search_tolerance);
+    for (int step = 0; step < SPLIT_DELTA_SEARCH_STEPS; ++step)
+    {
+        if (fa < fb)
+        {
+            hi = b;
+            b = a;
+            fb = fa;
+            a = hi - ratio * (hi - lo);
+            fa = split_joint_norm(state, exp(a), SPLIT_SEARCH_POWER_STEPS, search_tolerance);
+        }
+        else
+        {
+            lo = a;
+            a = b;
+            fa = fb;
+            b = lo + ratio * (hi - lo);
+            fb = split_joint_norm(state, exp(b), SPLIT_SEARCH_POWER_STEPS, search_tolerance);
+        }
+    }
+    split->delta = exp(0.5 * (lo + hi));
+    split->delta_center = split->delta;
+    split->center_norm =
+        split_set_step_size(state, split_joint_norm(state, split->delta, params->sv_max_iter, params->sv_tol));
+}
+
+/* At a restart, move delta toward the balance of the w and y motion. It stays near the searched value: unbounded, it
+   can drift to 0 where A dominates, which freezes w. The new step uses, with kappa = delta / delta_center,
+   delta G + A'A / delta <= max(kappa, 1 / kappa) (delta_center G + A'A / delta_center). */
+static void split_adapt_delta(pdhg_solver_state_t *state, double dwGdw, double dy)
+{
+    split_context_t *split = state->inner_solver->split;
+    if (!(split->center_norm > 0.0) || !(dy > 1e-14) || !(dwGdw > 1e-28))
+        return;
+    double target = sqrt(split->constraint_norm / sqrt(split->lifted_norm) * sqrt(dwGdw) / dy);
+    double next = pow(split->delta, 1.0 - SPLIT_DELTA_SMOOTHING) * pow(target, SPLIT_DELTA_SMOOTHING);
+    next = fmin(fmax(next, split->delta / SPLIT_DELTA_MAX_CHANGE), split->delta * SPLIT_DELTA_MAX_CHANGE);
+    next = fmin(fmax(next, split->delta_center / SPLIT_DELTA_RANGE), split->delta_center * SPLIT_DELTA_RANGE);
+    if (!isfinite(next) || fabs(next - split->delta) <= 1e-3 * split->delta)
+        return;
+    split->delta = next;
+    double kappa = next / split->delta_center;
+    split_set_step_size(state, fmax(kappa, 1.0 / kappa) * split->center_norm);
+}
+
+/* eta from the sum bound at delta = ||A|| / sqrt(||G||), for nonconvex Q: the joint norm needs G >= 0. */
+static void split_set_balanced_step(pdhg_solver_state_t *state)
+{
+    split_context_t *split = state->inner_solver->split;
+    double norm_A = split->constraint_norm;
+    double norm_G = split->lifted_norm;
+    if (norm_A > 0.0)
+    {
+        split->delta = norm_A / sqrt(norm_G);
+        state->step_size = SPLIT_STEP_SAFETY / sqrt(2.0 * norm_A * sqrt(norm_G));
     }
     else
     {
-        pdhcg_device_primal_gradient_descent(state->dual_product,
-                                             state->current_primal_solution,
-                                             state->reflected_primal_solution,
-                                             state->objective_vector,
-                                             state->quadratic_objective_term->primal_obj_product,
-                                             state->variable_lower_bound,
-                                             state->variable_upper_bound,
-                                             alpha,
-                                             state->num_variables);
+        split->delta = 1.0;
+        state->step_size = SPLIT_STEP_SAFETY / sqrt(norm_G);
     }
+}
+
+/* Phase 1: w becomes a prox center. d = lambda_lo + p with p = 1.1 |lambda_lo| keeps Q + p I - d I >= 0. */
+static void split_enter_smoothing(pdhg_solver_state_t *state, const pdhg_parameters_t *params)
+{
+    split_context_t *split = state->inner_solver->split;
+    const quadratic_objective_term_t *q = state->quadratic_objective_term;
+    double lambda_lo = fmin(q->nonconvexity - SPLIT_MINORANT_MARGIN * params->sv_tol * q->norm, 0.0);
+    split->prox_scalar = (1.0 - SPLIT_NONCONVEX_SHIFT) * lambda_lo;
+    int n = state->num_variables;
+    if (n > 0)
+    {
+        double *host = (double *)safe_malloc((size_t)n * sizeof(double));
+        for (int i = 0; i < n; ++i)
+            host[i] = split->prox_scalar;
+        DEVICE_CHECK(
+            pdhcg_device_copy(split->prox_diagonal, host, (size_t)n * sizeof(double), PDHCG_COPY_HOST_TO_DEVICE));
+        free(host);
+    }
+    split->lifted_norm = (q->norm + split->prox_scalar) / SPECTRAL_ESTIMATE_STEP_SAFETY;
+    split_set_balanced_step(state);
+    split->phase = 1;
+    split->expansions = 0;
+}
+
+/* Phase 0, at a restart: switch to phase 1 after repeated restarts whose fixed-point residual grew. */
+static void split_track_expansion(pdhg_solver_state_t *state, const pdhg_parameters_t *params)
+{
+    split_context_t *split = state->inner_solver->split;
+    if (split->phase != 0 || state->total_count <= params->termination_evaluation_frequency)
+        return;
+    double r = state->fixed_point_error;
+    double r0 = state->initial_fixed_point_error;
+    if (r <= params->restart_params.sufficient_reduction_for_restart * r0)
+        split->expansions = 0;
+    else if (r > r0)
+        split->expansions += r > SPLIT_EXPANSION_BURST * r0 ? SPLIT_EXPANSION_PATIENCE : 1;
+    if (split->expansions >= SPLIT_EXPANSION_PATIENCE)
+        split_enter_smoothing(state, params);
+}
+
+static void split_primal_update(pdhg_solver_state_t *state, double step_size)
+{
+    split_context_t *split = state->inner_solver->split;
+    const double *objective = state->objective_vector;
+    if (split->lifted)
+    {
+        split_lifted_product(state, split->current_w);
+        pdhcg_device_vector_add(state->objective_vector,
+                                state->quadratic_objective_term->primal_obj_product,
+                                split->effective_objective,
+                                state->num_variables);
+        objective = split->effective_objective;
+    }
+    if (state->is_this_major_iteration || state->has_variable_cones)
+    {
+        pdhcg_device_compute_diagonal_q_next_pdhg_primal_solution_major(state->current_primal_solution,
+                                                                        state->pdhg_primal_solution,
+                                                                        state->reflected_primal_solution,
+                                                                        state->cones.coordinate_type,
+                                                                        split->prox_diagonal,
+                                                                        state->dual_product,
+                                                                        objective,
+                                                                        state->variable_lower_bound,
+                                                                        state->variable_upper_bound,
+                                                                        state->num_variables,
+                                                                        step_size);
+    }
+    else
+    {
+        pdhcg_device_compute_diagonal_q_next_pdhg_primal_solution(state->current_primal_solution,
+                                                                  state->reflected_primal_solution,
+                                                                  split->prox_diagonal,
+                                                                  state->dual_product,
+                                                                  objective,
+                                                                  state->variable_lower_bound,
+                                                                  state->variable_upper_bound,
+                                                                  state->num_variables,
+                                                                  step_size);
+    }
+}
+
+/* Runs after the cone projection and before the Halpern step. In phase 1, x+ = (reflected + current) / 2. */
+static void split_w_update(pdhg_solver_state_t *state, double beta)
+{
+    split_context_t *split = state->inner_solver->split;
+    if (!split->lifted)
+        return;
+    int n = state->num_variables;
+    size_t bytes = (size_t)n * sizeof(double);
+    DEVICE_CHECK(pdhcg_device_copy(split->reflected_w, split->current_w, bytes, PDHCG_COPY_DEVICE_TO_DEVICE));
+    if (split->phase == 1)
+    {
+        host_scalar_scal(state, n, 1.0 - SPLIT_SMOOTHING_RATE, split->reflected_w);
+        host_scalar_axpy(state, n, 0.5 * SPLIT_SMOOTHING_RATE, state->reflected_primal_solution, split->reflected_w);
+        host_scalar_axpy(state, n, 0.5 * SPLIT_SMOOTHING_RATE, state->current_primal_solution, split->reflected_w);
+    }
+    else
+    {
+        host_scalar_scal(state, n, 1.0 / (1.0 + beta), split->reflected_w);
+        host_scalar_axpy(state, n, beta / (1.0 + beta), state->reflected_primal_solution, split->reflected_w);
+    }
+    if (state->is_this_major_iteration)
+        DEVICE_CHECK(pdhcg_device_copy(split->pdhg_w, split->reflected_w, bytes, PDHCG_COPY_DEVICE_TO_DEVICE));
+    host_scalar_scal(state, n, 2.0, split->reflected_w);
+    host_scalar_axpy(state, n, -1.0, split->current_w, split->reflected_w);
 }
 
 void pdhg_update(pdhg_solver_state_t *state)
 {
     double primal_step_size = compute_primal_step_size(state);
     double dual_step_size = state->step_size * state->primal_weight;
+    split_context_t *split = state->inner_solver->mode == INNER_SOLVER_SPLIT ? state->inner_solver->split : NULL;
+    if (split)
+        dual_step_size /= split->delta;
 
     pdhcg_spmv_execute(state->sparse_handle,
                        state->spmv_ctx_At,
@@ -643,11 +924,11 @@ void pdhg_update(pdhg_solver_state_t *state)
 
     switch (state->inner_solver->mode)
     {
-        case INNER_SOLVER_LINEARIZED:
-            linearized_quadratic_primal_update(state, primal_step_size);
-            break;
         case INNER_SOLVER_INNER_LOOP:
             primal_BB_step_size_update(state, primal_step_size);
+            break;
+        case INNER_SOLVER_SPLIT:
+            split_primal_update(state, primal_step_size);
             break;
         case INNER_SOLVER_DIRECT:
             if (state->quadratic_objective_term->quad_obj_type == PDHCG_NON_Q)
@@ -662,13 +943,17 @@ void pdhg_update(pdhg_solver_state_t *state)
 
     if (state->has_variable_cones && state->inner_solver->mode != INNER_SOLVER_INNER_LOOP)
     {
-        if (state->inner_solver->mode == INNER_SOLVER_DIRECT &&
-            state->quadratic_objective_term->quad_obj_type == PDHCG_DIAG_Q)
-            project_cone_runtime_diag_q(state, &state->cones, state->reflected_primal_solution, NULL);
+        const double *diagonal = split ? (split->weighted_projection ? split->prox_diagonal : NULL)
+                                       : state->quadratic_objective_term->diagonal_objective_matrix;
+        if (diagonal)
+            project_cone_runtime_diag_q(state, &state->cones, diagonal, state->reflected_primal_solution, NULL);
         else
             project_cone_runtime(state, &state->cones, state->pdhg_primal_solution,
                                  state->reflected_primal_solution, state->cones.projection_workspace, NULL);
     }
+
+    if (split)
+        split_w_update(state, state->step_size * split->delta * state->primal_weight);
 
     pdhcg_spmv_execute(state->sparse_handle,
                        state->spmv_ctx_A,
@@ -748,6 +1033,21 @@ void halpern_update(pdhg_solver_state_t *state, double reflection_coefficient)
                                 state->num_constraints,
                                 weight,
                                 reflection_coefficient);
+    if (state->inner_solver->mode == INNER_SOLVER_SPLIT && state->inner_solver->split->lifted)
+    {
+        /* Nonconvex Q: w is not averaged, these weights give w+. */
+        split_context_t *split = state->inner_solver->split;
+        pdhcg_device_halpern_update(split->initial_w,
+                                    split->current_w,
+                                    split->reflected_w,
+                                    NULL,
+                                    NULL,
+                                    NULL,
+                                    state->num_variables,
+                                    0,
+                                    split->nonconvex ? 1.0 : weight,
+                                    split->nonconvex ? 0.5 : reflection_coefficient);
+    }
 }
 
 static void pdhg_step(pdhg_solver_state_t *state,
@@ -768,9 +1068,9 @@ void pdhg_iterations(pdhg_solver_state_t *state,
     if (iterations <= 0)
         return;
 
-    if (state->inner_solver->linearized_context)
+    if (state->inner_solver->fused_context)
     {
-        pdhcg_device_linearized_execute(state, params, iterations);
+        pdhcg_device_fused_execute(state, params, iterations);
         state->inner_count += iterations;
         state->total_count += iterations;
         state->is_this_major_iteration = true;
@@ -818,6 +1118,19 @@ void perform_restart(pdhg_solver_state_t *state, const pdhg_parameters_t *params
     pdhcg_all_reduce_scalar(state->grid_context, &dual_dist_sq, PDHCG_OP_SUM, PDHCG_SCOPE_COL, false);
     dual_dist = sqrt(dual_dist_sq);
 
+    split_context_t *split = state->inner_solver->mode == INNER_SOLVER_SPLIT && state->inner_solver->split->lifted
+        ? state->inner_solver->split
+        : NULL;
+    double split_dwGdw = 0.0;
+    double split_dual_dist = dual_dist;
+    if (split)
+    {
+        /* Primal weight target: sqrt(delta^-1 |dw|_G^2 + delta |dy|^2) / |dx| */
+        pdhcg_device_vector_sub(split->delta_w, split->pdhg_w, split->initial_w, state->num_variables);
+        split_lifted_forms(state, split->delta_w, NULL, &split_dwGdw, NULL);
+        dual_dist = sqrt(split_dwGdw / split->delta + split->delta * dual_dist * dual_dist);
+    }
+
     double ratio_infeas = state->relative_dual_residual / state->relative_primal_residual;
 
     if (primal_dist > 1e-16 && dual_dist > 1e-16 && primal_dist < 1e12 && dual_dist < 1e12 && ratio_infeas > 1e-8 &&
@@ -863,6 +1176,17 @@ void perform_restart(pdhg_solver_state_t *state, const pdhg_parameters_t *params
                                    state->num_constraints * sizeof(double),
                                    PDHCG_COPY_DEVICE_TO_DEVICE));
 
+    if (split)
+    {
+        size_t bytes = (size_t)state->num_variables * sizeof(double);
+        DEVICE_CHECK(pdhcg_device_copy(split->initial_w, split->pdhg_w, bytes, PDHCG_COPY_DEVICE_TO_DEVICE));
+        DEVICE_CHECK(pdhcg_device_copy(split->current_w, split->pdhg_w, bytes, PDHCG_COPY_DEVICE_TO_DEVICE));
+        if (split->nonconvex)
+            split_track_expansion(state, params);
+        else
+            split_adapt_delta(state, split_dwGdw, split_dual_dist);
+    }
+
     state->inner_count = 0;
     state->last_trial_fixed_point_error = INFINITY;
     sync_step_sizes_to_device(state);
@@ -897,6 +1221,39 @@ void initialize_step_size_and_primal_weight(pdhg_solver_state_t *state, const pd
         }
     }
 
+    if (state->inner_solver->mode == INNER_SOLVER_SPLIT)
+    {
+        split_context_t *split = state->inner_solver->split;
+        double norm_A = constraint_matrix_is_zero ? 0.0 : SPECTRAL_ESTIMATE_STEP_SAFETY / state->step_size;
+        split->constraint_norm = norm_A;
+        if (split->lifted_diagonal)
+            split->lifted = split->lifted_norm > SPLIT_LIFT_TOLERANCE * state->quadratic_objective_term->norm;
+        double norm_G = split->lifted_norm;
+        if (!split->lifted || norm_G <= 1e-12 * fmax(norm_A * norm_A, 1.0))
+        {
+            split->delta = 1.0;
+        }
+        else if (split->nonconvex && (state->has_variable_cones || state->affine_cones.num_blocks > 0 ||
+                                      state->affine_cones.split))
+        {
+            /* With cones, phase 0 can blow up and leave a cone multiplier that phase 1 never brings back. */
+            split_enter_smoothing(state, params);
+        }
+        else if (norm_A <= 0.0 || split->nonconvex)
+        {
+            split_set_balanced_step(state);
+        }
+        else
+        {
+            split_choose_delta(state, params);
+        }
+        size_t bytes = (size_t)state->num_variables * sizeof(double);
+        DEVICE_CHECK(pdhcg_device_copy(
+            split->current_w, state->current_primal_solution, bytes, PDHCG_COPY_DEVICE_TO_DEVICE));
+        DEVICE_CHECK(pdhcg_device_copy(
+            split->initial_w, state->current_primal_solution, bytes, PDHCG_COPY_DEVICE_TO_DEVICE));
+    }
+
     if (params->bound_objective_rescaling)
     {
         state->primal_weight = 1.0;
@@ -916,10 +1273,28 @@ void sync_step_sizes_to_device(pdhg_solver_state_t *state)
 
     double primal_step = compute_primal_step_size(state);
     double dual_step = state->step_size * state->primal_weight;
+    if (state->inner_solver->mode == INNER_SOLVER_SPLIT)
+        dual_step /= state->inner_solver->split->delta;
     DEVICE_CHECK(pdhcg_device_copy(
         state->d_primal_step_size, &primal_step, sizeof(double), PDHCG_COPY_HOST_TO_DEVICE));
     DEVICE_CHECK(pdhcg_device_copy(
         state->d_dual_step_size, &dual_step, sizeof(double), PDHCG_COPY_HOST_TO_DEVICE));
+
+    fused_context_t *fused = state->inner_solver->fused_context;
+    if (fused && fused->split_rule)
+    {
+        /* The rule of split_w_update. */
+        const split_context_t *split = state->inner_solver->split;
+        double beta = state->step_size * split->delta * state->primal_weight;
+        double rule[4] = {
+            1.0 / (1.0 + beta), beta / (1.0 + beta), 0.0, split->prox_scalar > 0.0 ? split->prox_scalar : 0.0};
+        if (split->phase == 1)
+        {
+            rule[0] = 1.0 - SPLIT_SMOOTHING_RATE;
+            rule[1] = rule[2] = 0.5 * SPLIT_SMOOTHING_RATE;
+        }
+        DEVICE_CHECK(pdhcg_device_copy(fused->split_rule, rule, sizeof(rule), PDHCG_COPY_HOST_TO_DEVICE));
+    }
 }
 
 void compute_fixed_point_error(pdhg_solver_state_t *state)
@@ -967,15 +1342,21 @@ void compute_fixed_point_error(pdhg_solver_state_t *state)
     primal_norm = sqrt(primal_norm_sq);
 
     movement = primal_norm_sq * state->primal_weight + dual_norm_sq / state->primal_weight;
-
-    if (state->inner_solver->mode == INNER_SOLVER_LINEARIZED)
+    double lifted_cross = 0.0;
+    if (state->inner_solver->mode == INNER_SOLVER_SPLIT && state->inner_solver->split->lifted)
     {
-        /* The fixed-point metric gains eta * <dx, (L I - H) dx>. */
-        update_obj_product(state, state->delta_primal_solution);
-        double delta_h_delta =
-            compute_xQx(state, state->delta_primal_solution, state->quadratic_objective_term->primal_obj_product);
-        double linearization_norm = safeguarded_spectral_estimate(state->quadratic_objective_term->norm);
-        movement += state->step_size * (linearization_norm * primal_norm_sq - delta_h_delta);
+        /* The w block adds dw'G dw / (delta omega) - 2 eta dw'G dx. For nonconvex Q, G is indefinite and
+           ||G|| |dw|^2 / (delta omega) replaces both terms. */
+        split_context_t *split = state->inner_solver->split;
+        pdhcg_device_vector_sub(split->delta_w, split->pdhg_w, split->reflected_w, state->num_variables);
+        host_scalar_scal(state, state->num_variables, 2.0, split->delta_w);
+        double dwGdw = 0.0;
+        if (split->nonconvex)
+            dwGdw = split->lifted_norm * reduced_dot(state, split->delta_w, split->delta_w);
+        else
+            split_lifted_forms(state, split->delta_w, state->delta_primal_solution, &dwGdw, &lifted_cross);
+        movement = primal_norm_sq * state->primal_weight + split->delta * dual_norm_sq / state->primal_weight +
+            dwGdw / (split->delta * state->primal_weight);
     }
 
     DEVICE_CHECK(pdhcg_device_dot(state->blas_handle,
@@ -988,7 +1369,7 @@ void compute_fixed_point_error(pdhg_solver_state_t *state)
 
     pdhcg_all_reduce_scalar(state->grid_context, &cross_term, PDHCG_OP_SUM, PDHCG_SCOPE_ROW, false);
 
-    interaction = 2 * state->step_size * cross_term;
+    interaction = 2 * state->step_size * (cross_term - lifted_cross);
 
     state->fixed_point_error = sqrt(fmax(0.0, movement + interaction));
     if (state->problem_type == CONVEX_QP && state->inner_solver->mode == INNER_SOLVER_INNER_LOOP)

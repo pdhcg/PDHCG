@@ -42,14 +42,14 @@ typedef enum {
 ```c
 typedef enum {
   NON_DIAGONAL_QUADRATIC_INNER = 0,
-  NON_DIAGONAL_QUADRATIC_LINEARIZED = 1
+  NON_DIAGONAL_QUADRATIC_SPLIT = 1
 } non_diagonal_quadratic_mode_t;
 ```
 
-`NON_DIAGONAL_QUADRATIC_LINEARIZED` replaces the non-diagonal quadratic
-proximal inner solve with one gradient evaluation and one box/cone projection.
-This parameter only affects non-diagonal Q; diagonal Q uses automatic mode
-selection. The default is `NON_DIAGONAL_QUADRATIC_LINEARIZED`.
+`NON_DIAGONAL_QUADRATIC_SPLIT`, the default, needs no inner loop (see
+[Algorithm](../algorithm.md#split-update)). `NON_DIAGONAL_QUADRATIC_INNER` solves
+the proximal step with an inner loop. This parameter only affects non-diagonal Q;
+diagonal Q uses automatic mode selection.
 
 ## Matrix Format
 

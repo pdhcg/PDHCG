@@ -71,10 +71,10 @@ void project_cone_runtime(pdhg_solver_state_t *state,
 
 void project_cone_runtime_diag_q(pdhg_solver_state_t *state,
                                  cone_runtime_t *runtime,
+                                 const double *diagonal,
                                  double *reflected_primal,
                                  void *stream)
 {
-    const double *Q_diag = state->quadratic_objective_term->diagonal_objective_matrix;
     double *pdhg_primal = state->pdhg_primal_solution;
 
     for (int b = 0; b < runtime->num_buckets; ++b)
@@ -85,7 +85,7 @@ void project_cone_runtime_diag_q(pdhg_solver_state_t *state,
                                                                       reflected_primal,
                                                                       reflected_primal ? state->current_primal_solution : NULL,
                                                                       state->variable_rescaling,
-                                                                      Q_diag,
+                                                                      diagonal,
                                                                       state->d_primal_step_size,
                                                                       runtime->projection_workspace +
                                                                           PDHCG_CONE_WORKSPACE_STRIDE * bk->offset,
@@ -96,6 +96,11 @@ void project_cone_runtime_diag_q(pdhg_solver_state_t *state,
                                                                       bk->count,
                                                                       stream);
     }
+    project_psd_cones(runtime->psd,
+                      pdhg_primal,
+                      reflected_primal,
+                      reflected_primal ? state->current_primal_solution : NULL,
+                      stream);
     project_split_cones(state, runtime, pdhg_primal, reflected_primal);
 }
 

@@ -157,26 +157,6 @@ extern "C"
                                              double *delta_dual,
                                              int n_vars,
                                              int n_cons);
-    void pdhcg_device_primal_gradient_descent(const double *dual_product,
-                                              const double *current_primal_solution,
-                                              double *reflected_primal,
-                                              const double *objective_vector,
-                                              const double *objective_product,
-                                              const double *var_lb,
-                                              const double *var_ub,
-                                              const double stepsize,
-                                              const int n_vars);
-    void pdhcg_device_primal_gradient_descent_kernel_major(const double *dual_product,
-                                                           const double *current_primal_solution,
-                                                           double *reflected_primal,
-                                                           const unsigned char *coordinate_type,
-                                                           double *pdhg_primal_solution,
-                                                           const double *objective_vector,
-                                                           const double *objective_product,
-                                                           const double *var_lb,
-                                                           const double *var_ub,
-                                                           const double stepsize,
-                                                           const int n_vars);
     void pdhcg_device_compute_bb_alpha_safeguard(const double *d_norm_gtg, const double *d_tmp, double *d_alpha);
     void pdhcg_device_compute_bb_alpha_M(const double *d_stMs, const double *d_tmp, double *d_alpha);
     void pdhcg_device_scalar_sqrt_copy(const double *src, double *dst);

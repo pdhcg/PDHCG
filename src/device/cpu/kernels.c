@@ -366,52 +366,6 @@ void pdhcg_device_compute_delta_solution(const double *initial_primal,
     }
 }
 
-void pdhcg_device_primal_gradient_descent(const double *dual_product,
-                                          const double *current_primal_solution,
-                                          double *reflected_primal,
-                                          const double *objective_vector,
-                                          const double *objective_product,
-                                          const double *var_lb,
-                                          const double *var_ub,
-                                          const double stepsize,
-                                          const int n_vars)
-{
-#pragma omp parallel for schedule(static) if (n_vars >= 1024)
-    for (int i = 0; i < n_vars; ++i)
-    {
-        double current_grad = objective_product[i] + objective_vector[i] - dual_product[i];
-        double current_primal_sol = current_primal_solution[i];
-        double next_primal_sol = current_primal_sol - stepsize * current_grad;
-        next_primal_sol = fmax(var_lb[i], fmin(next_primal_sol, var_ub[i]));
-        reflected_primal[i] = 2.0 * next_primal_sol - current_primal_sol;
-    }
-}
-
-void pdhcg_device_primal_gradient_descent_kernel_major(const double *dual_product,
-                                                       const double *current_primal_solution,
-                                                       double *reflected_primal,
-                                                       const unsigned char *coordinate_type,
-                                                       double *pdhg_primal_solution,
-                                                       const double *objective_vector,
-                                                       const double *objective_product,
-                                                       const double *var_lb,
-                                                       const double *var_ub,
-                                                       const double stepsize,
-                                                       const int n_vars)
-{
-#pragma omp parallel for schedule(static) if (n_vars >= 1024)
-    for (int i = 0; i < n_vars; ++i)
-    {
-        double current_grad = objective_product[i] + objective_vector[i] - dual_product[i];
-        double current_primal_sol = current_primal_solution[i];
-        double next_primal_sol = current_primal_sol - stepsize * current_grad;
-        next_primal_sol = fmax(var_lb[i], fmin(next_primal_sol, var_ub[i]));
-        pdhg_primal_solution[i] = next_primal_sol;
-        if (!coordinate_type || coordinate_type[i] == 0)
-            reflected_primal[i] = 2.0 * next_primal_sol - current_primal_sol;
-    }
-}
-
 void pdhcg_device_compute_bb_alpha_safeguard(const double *d_norm_gtg, const double *d_tmp, double *d_alpha)
 {
     *d_alpha = (*d_norm_gtg * *d_norm_gtg) / *d_tmp;

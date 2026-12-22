@@ -31,9 +31,11 @@ extern "C"
                               double *workspace,
                               void *stream);
 
-    /* NULL defers reflection to the fused reflection/Halpern update. */
+    /* Projection in the norm I + tau diagonal, which must be constant on each PSD block.
+       NULL defers reflection to the fused reflection/Halpern update. */
     void project_cone_runtime_diag_q(pdhg_solver_state_t *state,
                                      cone_runtime_t *runtime,
+                                     const double *diagonal,
                                      double *reflected_primal,
                                      void *stream);
 

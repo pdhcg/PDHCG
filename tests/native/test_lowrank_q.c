@@ -19,7 +19,7 @@ limitations under the License.
 #include <math.h>
 #include <stdio.h>
 
-static int solve_linearized_case(int with_sparse_q)
+static int solve_split_case(int with_sparse_q)
 {
     static const int a_row[] = {0, 0};
     static const int r_row[] = {0, 2};
@@ -55,7 +55,7 @@ static int solve_linearized_case(int with_sparse_q)
     pdhg_parameters_t parameters;
     set_default_parameters(&parameters);
     parameters.verbose = 0;
-    parameters.non_diagonal_quadratic_mode = NON_DIAGONAL_QUADRATIC_LINEARIZED;
+    parameters.non_diagonal_quadratic_mode = NON_DIAGONAL_QUADRATIC_SPLIT;
     parameters.termination_criteria.eps_optimal_relative = 1e-7;
     parameters.termination_criteria.eps_feasible_relative = 1e-7;
     parameters.termination_criteria.time_sec_limit = 10.0;
@@ -74,7 +74,7 @@ static int solve_linearized_case(int with_sparse_q)
 
 int main(void)
 {
-    int pass = solve_linearized_case(0) && solve_linearized_case(1);
+    int pass = solve_split_case(0) && solve_split_case(1);
     printf("%s\n", pass ? "PASS" : "FAIL");
     return pass ? 0 : 1;
 }

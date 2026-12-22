@@ -116,33 +116,14 @@ static pdhg_parameters_t scaling_parameters(non_diagonal_quadratic_mode_t mode, 
     return params;
 }
 
-static void check_scaling(int lowrank, int with_middle, int ruiz)
+/* Equilibration sees A alone. A = [1, 1] has unit columns, so every variable scale stays 1. */
+static void check_quadratic_left_out(non_diagonal_quadratic_mode_t mode, int lowrank, int with_middle, int ruiz)
 {
     qp_problem_t *problem = make_problem(lowrank, with_middle);
-    pdhg_parameters_t params = scaling_parameters(NON_DIAGONAL_QUADRATIC_LINEARIZED, ruiz);
+    pdhg_parameters_t params = scaling_parameters(mode, ruiz);
     pdhg_solver_state_t *state = initialize_scaled_problem(&params, problem);
-
-    const double multiplier = with_middle ? 2.0 : 1.0;
-    const double expected0 =
-        lowrank ? (ruiz ? sqrt(12.0 * multiplier) : sqrt(1.0 + 21.0 * multiplier)) : (ruiz ? 4.0 : 5.0);
-    const double expected1 =
-        lowrank ? (ruiz ? sqrt(16.0 * multiplier) : sqrt(1.0 + 28.0 * multiplier)) : (ruiz ? 4.0 : 5.0);
-    check_close(
-        lowrank ? "low-rank variable scale 0" : "sparse variable scale 0", state->variable_rescaling[0], expected0);
-    check_close(
-        lowrank ? "low-rank variable scale 1" : "sparse variable scale 1", state->variable_rescaling[1], expected1);
-
-    pdhg_solver_state_free(state);
-    qp_problem_free(problem);
-}
-
-static void check_inner_unchanged(void)
-{
-    qp_problem_t *problem = make_problem(0, 0);
-    pdhg_parameters_t params = scaling_parameters(NON_DIAGONAL_QUADRATIC_INNER, 1);
-    pdhg_solver_state_t *state = initialize_scaled_problem(&params, problem);
-    check_close("inner variable scale 0", state->variable_rescaling[0], 1.0);
-    check_close("inner variable scale 1", state->variable_rescaling[1], 1.0);
+    check_close(lowrank ? "low-rank variable scale 0" : "sparse variable scale 0", state->variable_rescaling[0], 1.0);
+    check_close(lowrank ? "low-rank variable scale 1" : "sparse variable scale 1", state->variable_rescaling[1], 1.0);
     pdhg_solver_state_free(state);
     qp_problem_free(problem);
 }
@@ -198,13 +179,14 @@ static void check_deferred_range(int lowrank, int underflow)
 
 int main(void)
 {
-    check_scaling(0, 0, 1);
-    check_scaling(0, 0, 0);
-    check_scaling(1, 0, 1);
-    check_scaling(1, 0, 0);
-    check_scaling(1, 1, 1);
-    check_scaling(1, 1, 0);
-    check_inner_unchanged();
+    const non_diagonal_quadratic_mode_t modes[] = {NON_DIAGONAL_QUADRATIC_SPLIT, NON_DIAGONAL_QUADRATIC_INNER};
+    for (int mode = 0; mode < 2; ++mode)
+        for (int ruiz = 0; ruiz < 2; ++ruiz)
+        {
+            check_quadratic_left_out(modes[mode], 0, 0, ruiz);
+            check_quadratic_left_out(modes[mode], 1, 0, ruiz);
+            check_quadratic_left_out(modes[mode], 1, 1, ruiz);
+        }
     check_deferred_range(0, 0);
     check_deferred_range(0, 1);
     check_deferred_range(1, 0);

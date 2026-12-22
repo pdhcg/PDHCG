@@ -605,7 +605,7 @@ static void test_unconstrained_quadratic(void)
         create_qp_problem(c, &Q, NULL, NULL, &A, NULL, NULL, NULL, NULL, NULL, 0, NULL, NULL, NULL, 0, NULL);
     snprintf(case_name, sizeof(case_name), "unconstrained quadratic with zero-row A");
     pdhg_parameters_t params = scaling_parameters(9);
-    params.non_diagonal_quadratic_mode = NON_DIAGONAL_QUADRATIC_LINEARIZED;
+    params.non_diagonal_quadratic_mode = NON_DIAGONAL_QUADRATIC_SPLIT;
     compare_scaling(problem, &params);
     qp_problem_free(problem);
 }
@@ -690,7 +690,7 @@ static void test_initialization(int kind)
         abort();
     ++cases;
     pdhg_parameters_t params = scaling_parameters(9);
-    params.non_diagonal_quadratic_mode = NON_DIAGONAL_QUADRATIC_LINEARIZED;
+    params.non_diagonal_quadratic_mode = NON_DIAGONAL_QUADRATIC_SPLIT;
     pdhg_solver_state_t *reference = create_cpu_reference(&params, problem);
     const int n = problem->num_variables;
     const int m = problem->num_constraints;
@@ -1045,14 +1045,13 @@ int main(void)
             ++middle->row_ptr[problem->num_rank_lowrank_obj];
             ++problem->objective_lowrank_middle_matrix_num_nonzeros;
         }
-        for (int linearized = 0; linearized <= 1; ++linearized)
+        for (int split = 0; split <= 1; ++split)
         {
             for (int method = 0; method <= 9; ++method)
             {
-                snprintf(case_name, sizeof(case_name), "Q=%d linearized=%d method=%d", kind, linearized, method);
+                snprintf(case_name, sizeof(case_name), "Q=%d split=%d method=%d", kind, split, method);
                 pdhg_parameters_t params = scaling_parameters(method);
-                params.non_diagonal_quadratic_mode =
-                    linearized ? NON_DIAGONAL_QUADRATIC_LINEARIZED : NON_DIAGONAL_QUADRATIC_INNER;
+                params.non_diagonal_quadratic_mode = split ? NON_DIAGONAL_QUADRATIC_SPLIT : NON_DIAGONAL_QUADRATIC_INNER;
                 compare_scaling(problem, &params);
             }
         }

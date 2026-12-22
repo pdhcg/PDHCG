@@ -144,7 +144,7 @@ On variable-cone blocks, use the corresponding diagonal-metric cone projection
 $\Pi_{\mathcal K_v}^{M_J}(r_J^k)$. The metric is essential for coupled cone
 coordinates; Appendix C of the paper gives the weighted projection formulas.
 The implementation uses these specialized projections where supported;
-models with diagonal $Q$ and PSD variable blocks use the linearized update below.
+models with diagonal $Q$ and PSD variable blocks use the split update below.
 
 #### Inner iterations
 
@@ -166,39 +166,69 @@ $Hu=Qu+R^\top(D(Ru))$, preserving the sparse and low-rank representation.
 See [inner solver parameters](python/parameters.md#inner-solver)
 for accuracy and iteration controls.
 
-#### Linearized update
+#### Split update
 
-The default `linearized` mode changes the proximal metric. Choose a curvature bound
-$L\geq\lambda_{\max}(H)$ and add the term
-
-$$
-\begin{gathered}
-\tfrac12\|x-x^k\|_S^2,\\
-S=LI-H\succeq0
-\end{gathered}
-$$
-
-to the original primal subproblem. The resulting projection metric is
+The default `split` mode costs one $H$ product per iteration and no inner
+loop. Write
 
 $$
-M_S=I+\tau(H+S)=(1+\tau L)I.
+H=D+G,\qquad D\ \text{diagonal},\quad G\succeq0.
 $$
 
-The quadratic terms combine into a scalar Hessian, so completing the square
-now gives one Euclidean projection:
+$D$ goes into the norm $M$ of the projection, and $G$ is lifted with an
+auxiliary variable $w$:
+
+$$
+\tfrac12x^\top Gx=\max_w\;x^\top Gw-\tfrac12w^\top Gw.
+$$
+
+With $\tau=\eta/\omega$, $\beta=\eta\delta\omega$ and
+$\sigma=\eta\omega/\delta$, one iteration is
 
 $$
 \begin{aligned}
-\alpha&=(L+\tau^{-1})^{-1},\\
-d^k&=Hx^k+c-A^\top y^k-F^\top z^k,\\
-x^{k+1}&=\Pi_{\mathcal X}(x^k-\alpha d^k).
+M&=I+\tau D,\\
+r^k&=M^{-1}\!\left(v^k-\tau(c+Gw^k)\right),\\
+x^{k+1}&=\Pi_{\mathcal X}^{M}(r^k),\\
+w^{k+1}&=\frac{w^k+\beta(2x^{k+1}-x^k)}{1+\beta},
 \end{aligned}
 $$
 
-This update solves the modified proximal subproblem defined by the chosen
-metric. The implementation uses a safeguarded spectral estimate for $L$.
+followed by the dual updates with step $\sigma$. $D$ is as large as the
+projection allows:
+
+| Variable block $J$ | Supported $M$ | $D$ for $H=\operatorname{diag}(h)$ |
+|---|---|---|
+| Bounds, SOC, rotated SOC, exponential, power | any diagonal | $D_i=h_i$ |
+| PSD | multiples of $I$ | $D=(\min_{i\in J}h_i)\,I$ |
+
+For convex non-diagonal $H$, $D=0$.
+
+With $K=\begin{bmatrix}A\\F\end{bmatrix}$, the step satisfies
+
+$$
+\eta^2\,\lambda_{\max}\!\left(\delta G+K^\top K/\delta\right)\le0.99^2.
+$$
+
+A search near $\|K\|/\sqrt{\|G\|}$ picks the $\delta$ that allows the largest
+$\eta$. Restarts then adapt $\delta$ within a fixed range.
+
+For nonconvex $H$, the iteration starts with $D=0$. After repeated restarts
+without progress, or from the start when there are cones, $w$ becomes a prox
+center:
+
+$$
+\begin{gathered}
+D=(\lambda_{\mathrm{lo}}+p)I,\quad p=1.1\,|\lambda_{\mathrm{lo}}|,\quad G=H-D,\\
+w^{k+1}=w^k+\theta\left(x^{k+1}-w^k\right),\quad \theta=0.05,
+\end{gathered}
+$$
+
+where $\lambda_{\mathrm{lo}}$ is a lower estimate of $\lambda_{\min}(H)$. The
+result is a first-order stationary point, not necessarily a global minimum.
+
 [`NonDiagonalQuadraticMode`](python/parameters.md#scaling-and-quadratic-updates)
-selects `inner` or `linearized` for non-diagonal quadratic objectives.
+selects `split` (the default) or `inner` for non-diagonal quadratic objectives.
 
 After the primal update, form the extrapolated point for both dual updates:
 

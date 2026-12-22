@@ -201,28 +201,6 @@ extern "C"
     // Primal Inner Solver (Gradient Descent & Barzilai-Borwein)
     // ======================================================================
 
-    __global__ void primal_gradient_descent_kernel(const double *dual_product,
-                                                   const double *current_primal_solution,
-                                                   double *reflected_primal,
-                                                   const double *objective_vector,
-                                                   const double *objective_product,
-                                                   const double *var_lb,
-                                                   const double *var_ub,
-                                                   const double stepsize,
-                                                   const int n_vars);
-
-    __global__ void primal_gradient_descent_kernel_major(const double *dual_product,
-                                                         const double *current_primal_solution,
-                                                         double *reflected_primal,
-                                                         const unsigned char *coordinate_type,
-                                                         double *pdhg_primal_solution,
-                                                         const double *objective_vector,
-                                                         const double *objective_product,
-                                                         const double *var_lb,
-                                                         const double *var_ub,
-                                                         const double stepsize,
-                                                         const int n_vars);
-
     __global__ void compute_bb_alpha_safeguard_kernel(const double *d_norm_gtg, const double *d_tmp, double *d_alpha);
 
     __global__ void compute_bb_alpha_M_kernel(const double *d_stMs, const double *d_tmp, double *d_alpha);

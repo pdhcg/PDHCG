@@ -36,12 +36,6 @@ typedef enum
     CONE_SCALING_POCK_CHAMBOLLE,
 } cone_scaling_phase_t;
 
-typedef enum
-{
-    QUADRATIC_COLUMN_MAX,
-    QUADRATIC_COLUMN_SUM,
-} quadratic_column_stat_t;
-
 static int max_psd_order(const cone_blocks_t *cones)
 {
     int max_order = 0;
@@ -163,18 +157,12 @@ static double curtis_reid_exp_clamped(double value)
 
 static void scale_problem(pdhg_solver_state_t *state,
                           const double *constraint_rescaling,
-                          const double *variable_rescaling,
-                          bool include_quadratic_objective)
+                          const double *variable_rescaling)
 {
     device_sparse_matrix_csr_t *A = state->constraint_matrix;
-    device_sparse_matrix_csr_t *Q = state->quadratic_objective_term->objective_sparse_matrix;
-    device_sparse_matrix_csr_t *R = state->quadratic_objective_term->objective_lowrank_matrix;
 #ifdef _OPENMP
     const bool use_parallel = state->num_variables > 4096 || state->num_constraints > 4096 ||
-        (A->num_nonzeros > 65536 && state->num_constraints > 1) ||
-        (include_quadratic_objective &&
-         ((Q && Q->num_nonzeros > 65536 && state->num_variables > 1) ||
-          (R && R->num_nonzeros > 65536 && R->num_rows > 1)));
+        (A->num_nonzeros > 65536 && state->num_constraints > 1);
 #pragma omp parallel if (use_parallel)
 #endif
     {
@@ -208,38 +196,6 @@ static void scale_problem(pdhg_solver_state_t *state,
                 {
                     int col = A->col_ind[nz_idx];
                     A->val[nz_idx] /= (constraint_rescaling[row] * variable_rescaling[col]);
-                }
-            }
-        }
-
-        if (include_quadratic_objective)
-        {
-            if (Q)
-            {
-#ifdef _OPENMP
-#pragma omp for nowait
-#endif
-                for (int q_row = 0; q_row < state->num_variables; ++q_row)
-                {
-                    for (int nz_idx = Q->row_ptr[q_row]; nz_idx < Q->row_ptr[q_row + 1]; ++nz_idx)
-                    {
-                        int q_col = Q->col_ind[nz_idx];
-                        Q->val[nz_idx] /= (variable_rescaling[q_row] * variable_rescaling[q_col]);
-                    }
-                }
-            }
-            if (R && R->num_nonzeros > 0)
-            {
-#ifdef _OPENMP
-#pragma omp for nowait
-#endif
-                for (int r = 0; r < R->num_rows; ++r)
-                {
-                    for (int nz_idx = R->row_ptr[r]; nz_idx < R->row_ptr[r + 1]; ++nz_idx)
-                    {
-                        int col = R->col_ind[nz_idx];
-                        R->val[nz_idx] /= variable_rescaling[col];
-                    }
                 }
             }
         }
@@ -319,7 +275,6 @@ static void pin_scaled_fixed_cone_bounds(pdhg_solver_state_t *state, const qp_pr
 static void curtis_reid_rescaling(pdhg_solver_state_t *state,
                                   const qp_problem_t *problem,
                                   int num_iterations,
-                                  bool include_quadratic_objective,
                                   bool use_cone_preserving_scaling,
                                   double *cum_constraint_rescaling,
                                   double *cum_variable_rescaling)
@@ -469,7 +424,7 @@ static void curtis_reid_rescaling(pdhg_solver_state_t *state,
         free(col_count);
     }
 
-    scale_problem(state, con_rescale, var_rescale, include_quadratic_objective);
+    scale_problem(state, con_rescale, var_rescale);
 
     for (int row = 0; row < num_cons; ++row)
         cum_constraint_rescaling[row] *= con_rescale[row];
@@ -481,80 +436,9 @@ static void curtis_reid_rescaling(pdhg_solver_state_t *state,
     free(psd_factor_log);
 }
 
-static void accumulate_lowrank_quadratic_column_bound(const pdhg_solver_state_t *state,
-                                                      const qp_problem_t *problem,
-                                                      quadratic_column_stat_t statistic,
-                                                      double *column_stat)
-{
-    const int rank = state->quadratic_objective_term->num_rank_lowrank_obj;
-    const device_sparse_matrix_csr_t *R = state->quadratic_objective_term->objective_lowrank_matrix;
-    if (rank <= 0 || !R || R->num_nonzeros <= 0)
-        return;
-
-    double *row_stat = safe_calloc((size_t)rank, sizeof(double));
-    double *middle_weight = safe_calloc((size_t)rank, sizeof(double));
-    for (int row = 0; row < rank; ++row)
-    {
-        for (int nz = R->row_ptr[row]; nz < R->row_ptr[row + 1]; ++nz)
-        {
-            const double value = fabs(R->val[nz]);
-            if (statistic == QUADRATIC_COLUMN_MAX)
-                row_stat[row] = fmax(row_stat[row], value);
-            else
-                row_stat[row] += value;
-        }
-    }
-
-    const CsrComponent *D = problem->objective_lowrank_middle_matrix;
-    if (D && problem->objective_lowrank_middle_matrix_num_nonzeros > 0)
-    {
-        for (int row = 0; row < rank; ++row)
-            for (int nz = D->row_ptr[row]; nz < D->row_ptr[row + 1]; ++nz)
-                middle_weight[row] += fabs(D->val[nz]) * row_stat[D->col_ind[nz]];
-    }
-    else
-    {
-        memcpy(middle_weight, row_stat, (size_t)rank * sizeof(double));
-    }
-
-    /* Bound the requested column norm of R' D R without forming a dense Hessian. */
-    for (int row = 0; row < rank; ++row)
-        for (int nz = R->row_ptr[row]; nz < R->row_ptr[row + 1]; ++nz)
-            column_stat[R->col_ind[nz]] += fabs(R->val[nz]) * middle_weight[row];
-
-    free(row_stat);
-    free(middle_weight);
-}
-
-/* Q-aware variable equilibration follows HPR-QP's scaling rule:
- * https://github.com/PolyU-IOR/HPR-QP */
-static void compute_quadratic_column_statistics(const pdhg_solver_state_t *state,
-                                                const qp_problem_t *problem,
-                                                quadratic_column_stat_t statistic,
-                                                double *column_stat)
-{
-    const device_sparse_matrix_csr_t *Q = state->quadratic_objective_term->objective_sparse_matrix;
-    if (Q && Q->num_nonzeros > 0)
-    {
-        for (int row = 0; row < state->num_variables; ++row)
-        {
-            for (int nz = Q->row_ptr[row]; nz < Q->row_ptr[row + 1]; ++nz)
-            {
-                const double value = fabs(Q->val[nz]);
-                if (statistic == QUADRATIC_COLUMN_MAX)
-                    column_stat[row] = fmax(column_stat[row], value);
-                else
-                    column_stat[row] += value;
-            }
-        }
-    }
-    accumulate_lowrank_quadratic_column_bound(state, problem, statistic, column_stat);
-}
-
 static void ruiz_rescaling(pdhg_solver_state_t *state,
                            const qp_problem_t *problem,
                            int num_iterations,
-                           bool include_quadratic_objective,
                            bool use_cone_preserving_scaling,
                            double *cum_constraint_rescaling,
                            double *cum_variable_rescaling)
@@ -563,7 +447,6 @@ static void ruiz_rescaling(pdhg_solver_state_t *state,
     int num_vars = state->num_variables;
     double *con_rescale = safe_malloc(num_cons * sizeof(double));
     double *var_rescale = safe_malloc(num_vars * sizeof(double));
-    double *quadratic_column_max = include_quadratic_objective ? safe_malloc((size_t)num_vars * sizeof(double)) : NULL;
 
     for (int iter = 0; iter < num_iterations; ++iter)
     {
@@ -599,13 +482,6 @@ static void ruiz_rescaling(pdhg_solver_state_t *state,
                 }
             }
         }
-        if (include_quadratic_objective)
-        {
-            memset(quadratic_column_max, 0, (size_t)num_vars * sizeof(double));
-            compute_quadratic_column_statistics(state, problem, QUADRATIC_COLUMN_MAX, quadratic_column_max);
-            for (int col = 0; col < num_vars; ++col)
-                var_rescale[col] = fmax(var_rescale[col], quadratic_column_max[col]);
-        }
         for (int i = 0; i < num_vars; ++i)
             var_rescale[i] = (var_rescale[i] < SCALING_EPSILON) ? 1.0 : sqrt(var_rescale[i]);
         for (int i = 0; i < num_cons; ++i)
@@ -615,13 +491,12 @@ static void ruiz_rescaling(pdhg_solver_state_t *state,
         apply_cone_scaling_adjustment(
             con_rescale, &problem->affine_cones, CONE_SCALING_RUIZ, use_cone_preserving_scaling);
 
-        scale_problem(state, con_rescale, var_rescale, include_quadratic_objective);
+        scale_problem(state, con_rescale, var_rescale);
         for (int i = 0; i < num_vars; ++i)
             cum_variable_rescaling[i] *= var_rescale[i];
         for (int i = 0; i < num_cons; ++i)
             cum_constraint_rescaling[i] *= con_rescale[i];
     }
-    free(quadratic_column_max);
     free(con_rescale);
     free(var_rescale);
 }
@@ -629,7 +504,6 @@ static void ruiz_rescaling(pdhg_solver_state_t *state,
 static void pock_chambolle_rescaling(pdhg_solver_state_t *state,
                                      const qp_problem_t *problem,
                                      double alpha,
-                                     bool include_quadratic_objective,
                                      bool use_cone_preserving_scaling,
                                      double *cum_constraint_rescaling,
                                      double *cum_variable_rescaling)
@@ -655,15 +529,6 @@ static void pock_chambolle_rescaling(pdhg_solver_state_t *state,
         }
     }
 
-    if (include_quadratic_objective)
-    {
-        double *quadratic_column_sum = safe_calloc((size_t)num_vars, sizeof(double));
-        compute_quadratic_column_statistics(state, problem, QUADRATIC_COLUMN_SUM, quadratic_column_sum);
-        for (int col = 0; col < num_vars; ++col)
-            var_rescale[col] += quadratic_column_sum[col];
-        free(quadratic_column_sum);
-    }
-
     for (int i = 0; i < num_vars; ++i)
         var_rescale[i] = (var_rescale[i] < SCALING_EPSILON) ? 1.0 : sqrt(var_rescale[i]);
     for (int i = 0; i < num_cons; ++i)
@@ -674,7 +539,7 @@ static void pock_chambolle_rescaling(pdhg_solver_state_t *state,
     apply_cone_scaling_adjustment(
         con_rescale, &problem->affine_cones, CONE_SCALING_POCK_CHAMBOLLE, use_cone_preserving_scaling);
 
-    scale_problem(state, con_rescale, var_rescale, include_quadratic_objective);
+    scale_problem(state, con_rescale, var_rescale);
     for (int i = 0; i < num_vars; ++i)
         cum_variable_rescaling[i] *= var_rescale[i];
     for (int i = 0; i < num_cons; ++i)
@@ -684,10 +549,8 @@ static void pock_chambolle_rescaling(pdhg_solver_state_t *state,
     free(var_rescale);
 }
 
-static void bound_obj_rescaling(pdhg_solver_state_t *state, bool include_quadratic_objective)
+static void bound_obj_rescaling(pdhg_solver_state_t *state)
 {
-    device_sparse_matrix_csr_t *Q = state->quadratic_objective_term->objective_sparse_matrix;
-    device_sparse_matrix_csr_t *R = state->quadratic_objective_term->objective_lowrank_matrix;
     double b_norm_sq = 0.0;
     for (int i = 0; i < state->num_constraints; ++i)
     {
@@ -723,21 +586,6 @@ static void bound_obj_rescaling(pdhg_solver_state_t *state, bool include_quadrat
         state->variable_upper_bound[i] *= state->constraint_bound_rescaling;
         state->objective_vector[i] *= state->objective_vector_rescaling;
     }
-    if (!include_quadratic_objective)
-        return;
-
-    for (int nnz_idx = 0; nnz_idx < (Q ? Q->num_nonzeros : 0); ++nnz_idx)
-    {
-        Q->val[nnz_idx] *= state->objective_vector_rescaling / state->constraint_bound_rescaling;
-    }
-    if (R && R->num_nonzeros > 0)
-    {
-        double R_scale_factor = sqrt(state->objective_vector_rescaling / state->constraint_bound_rescaling);
-        for (int nnz_idx = 0; nnz_idx < R->num_nonzeros; ++nnz_idx)
-        {
-            R->val[nnz_idx] *= R_scale_factor;
-        }
-    }
 }
 
 void pdhcg_device_rescale_problem(const pdhg_parameters_t *params,
@@ -754,8 +602,6 @@ void pdhcg_device_rescale_problem(const pdhg_parameters_t *params,
         state->variable_rescaling[i] = 1.0;
 
     bool use_cone_preserving_scaling = params->use_cone_preserving_scaling;
-    bool include_quadratic_objective =
-        uses_linearized_non_diagonal_update(params->non_diagonal_quadratic_mode, term->quad_obj_type);
     bool has_scaling = params->curtis_reid_iterations > 0 || params->l_inf_ruiz_iterations > 0 ||
         params->has_pock_chambolle_alpha || params->bound_objective_rescaling;
     if (params->curtis_reid_iterations > 0)
@@ -763,7 +609,6 @@ void pdhcg_device_rescale_problem(const pdhg_parameters_t *params,
         curtis_reid_rescaling(state,
                               device_problem,
                               params->curtis_reid_iterations,
-                              include_quadratic_objective,
                               use_cone_preserving_scaling,
                               state->constraint_rescaling,
                               state->variable_rescaling);
@@ -773,7 +618,6 @@ void pdhcg_device_rescale_problem(const pdhg_parameters_t *params,
         ruiz_rescaling(state,
                        device_problem,
                        params->l_inf_ruiz_iterations,
-                       include_quadratic_objective,
                        use_cone_preserving_scaling,
                        state->constraint_rescaling,
                        state->variable_rescaling);
@@ -783,21 +627,20 @@ void pdhcg_device_rescale_problem(const pdhg_parameters_t *params,
         pock_chambolle_rescaling(state,
                                  device_problem,
                                  params->pock_chambolle_alpha,
-                                 include_quadratic_objective,
                                  use_cone_preserving_scaling,
                                  state->constraint_rescaling,
                                  state->variable_rescaling);
     }
     if (params->bound_objective_rescaling)
     {
-        bound_obj_rescaling(state, include_quadratic_objective);
+        bound_obj_rescaling(state);
     }
     else
     {
         state->constraint_bound_rescaling = 1.0;
         state->objective_vector_rescaling = 1.0;
     }
-    if (!include_quadratic_objective && has_scaling)
+    if (has_scaling)
         finalize_quadratic_rescaling(state);
     if (term->quad_obj_type == PDHCG_DIAG_Q)
     {

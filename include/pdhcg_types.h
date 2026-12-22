@@ -47,7 +47,7 @@ extern "C"
     typedef enum
     {
         NON_DIAGONAL_QUADRATIC_INNER = 0,
-        NON_DIAGONAL_QUADRATIC_LINEARIZED = 1
+        NON_DIAGONAL_QUADRATIC_SPLIT = 1
     } non_diagonal_quadratic_mode_t;
 
     typedef struct

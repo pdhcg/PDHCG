@@ -29,7 +29,7 @@ def configure(model):
     return model
 
 
-@pytest.mark.parametrize("mode", ["inner", "linearized"])
+@pytest.mark.parametrize("mode", ["inner", "split"])
 def test_sparse_constrained_qp(solver_device, mode):
     # Q is SPD and non-diagonal. Choose c using a known KKT point:
     # x* = 1, Ax* = 2, row multipliers = 1, Qx* + c = A^T y*.
@@ -61,6 +61,34 @@ def test_sparse_constrained_qp(solver_device, mode):
     assert model.RelPrimalResidual <= 1e-7
     assert model.RelDualResidual <= 1e-7
     assert model.RelGap <= 1e-7
+
+
+@pytest.mark.parametrize("n", [8, 24])
+def test_split_dominant_directions(solver_device, n):
+    # Q = 50 Z Z' + tridiag(-1, 4, -1). c comes from the KKT point: Qx* + c - A'y* - lam = 0.
+    t = np.arange(n)
+    z = np.column_stack([np.cos(0.3 * t), np.sin(0.7 * t) + 0.5])
+    tridiagonal = sp.diags([-np.ones(n - 1), 4 * np.ones(n), -np.ones(n - 1)], [-1, 0, 1]).toarray()
+    q = sp.csr_matrix(50.0 * z @ z.T + tridiagonal)
+    active = n // 4
+    inside = n - 2 * active
+    a = sp.csr_matrix(np.vstack([np.ones(n), np.r_[np.zeros(2 * active), (-1.0) ** np.arange(inside)]]))
+    expected_x = np.r_[np.zeros(active), np.ones(active), np.full(inside, 0.5)]
+    expected_y = np.array([0.5, -0.25])
+    bound_multiplier = np.r_[np.ones(active), -np.ones(active), np.zeros(inside)]
+    c = a.T @ expected_y + bound_multiplier - q @ expected_x
+    b = a @ expected_x
+    model = configure(Model(
+        objective_vector=c, objective_matrix=q, constraint_matrix=a,
+        constraint_lower_bound=b, constraint_upper_bound=b,
+        variable_lower_bound=np.zeros(n), variable_upper_bound=np.ones(n),
+    ))
+    model.setParams(non_diagonal_quadratic_mode="split")
+    model.optimize(device=solver_device)
+
+    assert model.Status == "OPTIMAL"
+    np.testing.assert_allclose(model.X, expected_x, rtol=0, atol=5e-5)
+    np.testing.assert_allclose(model.Pi, expected_y, rtol=0, atol=5e-5)
 
 
 def infeasible_lp():
