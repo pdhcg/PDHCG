@@ -578,6 +578,72 @@ static int test_free_rows_and_lenient_fallback(void)
     return 0;
 }
 
+static int test_columns_after_columns_section(void)
+{
+    /* y, z, w, v, u are missing from COLUMNS and first appear in BOUNDS, QUADOBJ and QCMATRIX. */
+    static const char model[] = "NAME          LATE\n"
+                                "ROWS\n"
+                                " N  obj\n"
+                                " L  c1\n"
+                                "COLUMNS\n"
+                                "    x         obj       1         c1        1\n"
+                                "RHS\n"
+                                "    RHS       c1        4\n"
+                                "BOUNDS\n"
+                                " LO BOUND     y         0.5\n"
+                                " UP BOUND     y         3\n"
+                                " FR BOUND     z\n"
+                                " UP w 2\n"
+                                "QUADOBJ\n"
+                                "    x         y         1\n"
+                                "    y         y         2\n"
+                                "    z         z         1\n"
+                                "    v         v         4\n"
+                                "QCMATRIX   c1\n"
+                                "    u         u         1\n"
+                                "ENDATA\n";
+    const char *path = "test_mps_parser_late_tmp.mps";
+    CHECK(write_model(path, model));
+    qp_problem_t *problem = read_mps_file(path);
+    remove(path);
+    CHECK(problem != NULL);
+
+    CHECK(problem->num_variables == 6);
+    CHECK(problem->num_constraints == 1);
+    CHECK(check_close(problem->objective_vector[0], 1.0));
+    for (int j = 1; j < 6; ++j)
+        CHECK(check_close(problem->objective_vector[j], 0.0));
+    CHECK(check_close(problem->variable_lower_bound[1], 0.5) && check_close(problem->variable_upper_bound[1], 3.0));
+    CHECK(isinf(problem->variable_lower_bound[2]) && problem->variable_lower_bound[2] < 0.0);
+    CHECK(isinf(problem->variable_upper_bound[2]) && problem->variable_upper_bound[2] > 0.0);
+    CHECK(check_close(problem->variable_lower_bound[3], 0.0) && check_close(problem->variable_upper_bound[3], 2.0));
+    for (int j = 4; j < 6; ++j)
+        CHECK(check_close(problem->variable_lower_bound[j], 0.0) && isinf(problem->variable_upper_bound[j]));
+
+    CHECK(problem->constraint_matrix_num_nonzeros == 1);
+    CHECK(problem->constraint_matrix->col_ind[0] == 0);
+    CHECK(check_close(problem->constraint_upper_bound[0], 4.0));
+
+    const CsrComponent *Q = problem->objective_sparse_matrix;
+    CHECK(problem->objective_sparse_matrix_num_nonzeros == 5);
+    const int row_ptr[] = {0, 1, 3, 4, 4, 5, 5};
+    for (int i = 0; i <= 6; ++i)
+        CHECK(Q->row_ptr[i] == row_ptr[i]);
+    const int cols[] = {1, 0, 1, 2, 4};
+    const double values[] = {1, 1, 2, 1, 4};
+    for (int k = 0; k < 5; ++k)
+        CHECK(Q->col_ind[k] == cols[k] && check_close(Q->val[k], values[k]));
+
+    CHECK(problem->num_quadratic_constraints == 1);
+    CHECK(problem->quadratic_constraint_row_indices[0] == 0);
+    CHECK(problem->quadratic_constraint_offsets[1] == 1);
+    CHECK(problem->quadratic_constraint_rows[0] == 5 && problem->quadratic_constraint_cols[0] == 5);
+    CHECK(check_close(problem->quadratic_constraint_values[0], 1.0));
+
+    qp_problem_free(problem);
+    return 0;
+}
+
 int main(void)
 {
     CHECK(test_missing_file() == 0);
@@ -594,5 +660,6 @@ int main(void)
     CHECK(test_fixed_format_names_with_spaces() == 0);
     CHECK(test_fixed_format_qcmatrix_row_with_space() == 0);
     CHECK(test_free_rows_and_lenient_fallback() == 0);
+    CHECK(test_columns_after_columns_section() == 0);
     return 0;
 }

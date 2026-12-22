@@ -512,6 +512,21 @@ static int read_value(MpsParserState *state, const char *token, double *value)
     return 0;
 }
 
+static bool is_number(const char *token)
+{
+    char *end = NULL;
+    pdhcg_parse_double(token, &end);
+    return end != token && *end == '\0';
+}
+
+/* Adds a column first named in BOUNDS or a quadratic section. Returns its index, or -1. */
+static int add_late_column(MpsParserState *state, const char *name)
+{
+    if (!ensure_column_capacity(state))
+        return -1;
+    return namemap_put(&state->col_map, name);
+}
+
 static bool is_objective_row(const MpsParserState *state, const char *name)
 {
     return state->objective_row_name && strcmp(name, state->objective_row_name) == 0;
@@ -1216,7 +1231,7 @@ static int parse_quadobj_section(MpsParserState *state, char **tokens, int n_tok
 
     int col_idx1 = namemap_get(&state->col_map, row_name1);
     int col_idx2 = namemap_get(&state->col_map, row_name2);
-    if (col_idx1 == -1 || col_idx2 == -1)
+    if ((col_idx1 == -1 || col_idx2 == -1) && (n_tokens != 3 || !is_number(tokens[2])))
     {
         if (format_mismatch(state))
             return -1;
@@ -1227,6 +1242,10 @@ static int parse_quadobj_section(MpsParserState *state, char **tokens, int n_tok
                 row_name2);
         return 0;
     }
+    if (col_idx1 == -1 && (col_idx1 = add_late_column(state, row_name1)) == -1)
+        return -1;
+    if (col_idx2 == -1 && (col_idx2 = add_late_column(state, row_name2)) == -1)
+        return -1;
 
     if (col_idx1 == col_idx2)
     {
@@ -1312,7 +1331,7 @@ static int parse_qcmatrix_section(MpsParserState *state, char **tokens, int n_to
 
     int col_idx1 = namemap_get(&state->col_map, col_name1);
     int col_idx2 = namemap_get(&state->col_map, col_name2);
-    if (col_idx1 == -1 || col_idx2 == -1)
+    if ((col_idx1 == -1 || col_idx2 == -1) && (n_tokens != 3 || !is_number(tokens[2])))
     {
         if (format_mismatch(state))
             return -1;
@@ -1323,6 +1342,10 @@ static int parse_qcmatrix_section(MpsParserState *state, char **tokens, int n_to
                 col_name2);
         return 0;
     }
+    if (col_idx1 == -1 && (col_idx1 = add_late_column(state, col_name1)) == -1)
+        return -1;
+    if (col_idx2 == -1 && (col_idx2 = add_late_column(state, col_name2)) == -1)
+        return -1;
 
     if (state->qc_current_is_obj)
         return add_coo_entry(&state->coo_matrix_q, col_idx1, col_idx2, value);
@@ -1422,14 +1445,40 @@ static int parse_ranges_section(MpsParserState *state, char **tokens, int n_toke
     return 0;
 }
 
+/* Bound types without a value; BV may carry one. */
+static bool bound_takes_value(const char *bound_type)
+{
+    return strcmp(bound_type, "FR") != 0 && strcmp(bound_type, "MI") != 0 && strcmp(bound_type, "PL") != 0 &&
+        strcmp(bound_type, "BV") != 0;
+}
+
+/* Free format may leave out the set name. */
+static int bounds_column_position(const MpsParserState *state, char **tokens, int n_tokens)
+{
+    if (state->mode == MPS_FIXED)
+        return 2;
+    if (namemap_get(&state->col_map, tokens[1]) != -1)
+        return 1;
+    if (n_tokens > 2 && namemap_get(&state->col_map, tokens[2]) != -1)
+        return 2;
+    return n_tokens == (bound_takes_value(tokens[0]) ? 3 : 2) ? 1 : 2;
+}
+
+static bool bounds_line_complete(char **tokens, int n_tokens, int col_pos)
+{
+    int fields = n_tokens - col_pos;
+    if (bound_takes_value(tokens[0]))
+        return fields == 2 && is_number(tokens[col_pos + 1]);
+    return fields == 1 || (strcmp(tokens[0], "BV") == 0 && fields == 2 && is_number(tokens[col_pos + 1]));
+}
+
 static int parse_bounds_section(MpsParserState *state, char **tokens, int n_tokens)
 {
     if (n_tokens < 2)
         return format_mismatch(state) ? -1 : 0;
 
     const char *bound_type = tokens[0];
-    /* Free format may leave out the set name; fixed format keeps its field, perhaps blank. */
-    int col_pos = state->mode != MPS_FIXED && namemap_get(&state->col_map, tokens[1]) != -1 ? 1 : 2;
+    int col_pos = bounds_column_position(state, tokens, n_tokens);
     if ((col_pos >= n_tokens || n_tokens > col_pos + 2) && format_mismatch(state))
         return -1;
     if (col_pos >= n_tokens)
@@ -1441,7 +1490,12 @@ static int parse_bounds_section(MpsParserState *state, char **tokens, int n_toke
 
     int col_idx = namemap_get(&state->col_map, col_name);
     if (col_idx == -1)
-        return format_mismatch(state) ? -1 : 0;
+    {
+        if (!bounds_line_complete(tokens, n_tokens, col_pos))
+            return format_mismatch(state) ? -1 : 0;
+        if ((col_idx = add_late_column(state, col_name)) == -1)
+            return -1;
+    }
 
     /* Any explicit BOUNDS entry cancels the integer column's implicit [0, 1]. */
     state->col_binary_default[col_idx] = 0;
