@@ -289,6 +289,7 @@ typedef struct
     grid_context_t *grid_context;
 
     bool has_variable_cones;
+    bool has_primal_start; /* otherwise SOC and RSOC blocks start from a point of their own */
     cone_runtime_t cones;
     cone_runtime_t affine_cones;
     int num_original_variables;

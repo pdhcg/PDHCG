@@ -51,6 +51,23 @@ def test_model_variable_soc_columnar_input(solver_device) -> None:
     np.testing.assert_allclose(model.X, [3.0, 4.0, 5.0], atol=2e-4)
 
 
+@pytest.mark.parametrize("cone_type", [ConeType.SOC, ConeType.RSOC])
+def test_warm_start_keeps_cone_solution(solver_device, cone_type) -> None:
+    # min c'x over a cone block with x[0] = 1, started from its own solution.
+    model = Model(
+        objective_vector=np.array([0.0, 1.0, 1.0, 2.0]),
+        constraint_matrix=np.eye(1, 4), constraint_lower_bound=np.ones(1), constraint_upper_bound=np.ones(1),
+        variable_cones=ConeSpec(cone_type, np.array([0], dtype=np.int32), v_dims=2),
+    )
+    model.setParams(LogLevel=0, OptimalityTol=1e-6, FeasibilityTol=1e-6, TimeLimit=15.0)
+    model.optimize(device=solver_device)
+    assert model.Status == "OPTIMAL"
+    model.setWarmStart(primal=np.array(model.X), dual=np.array(model.Pi))
+    model.setParam("iteration_limit", 0)
+    model.optimize(device=solver_device)
+    assert model.Status == "OPTIMAL"
+
+
 def test_model_rejects_legacy_cone_dicts() -> None:
     with pytest.raises(TypeError, match="ConeSpec"):
         Model(

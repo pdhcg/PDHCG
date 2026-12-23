@@ -872,7 +872,7 @@ void initialize_split_cones(pdhg_solver_state_t *state)
     const distributed_cone_partition_t *partition = &state->grid_context->split_cones;
     distributed_cone_split_t *split = allocate_split_runtime(state, partition, CONE_AXIS_VARIABLE);
     state->cones.split = split;
-    if (split)
+    if (split && !state->has_primal_start)
         initialize_split_endpoints_kernel<<<((size_t)split->num_cones * 2 + DIST_CONE_THREADS - 1) / DIST_CONE_THREADS,
                                             DIST_CONE_THREADS>>>(
             *split, state->variable_rescaling, state->constraint_bound_rescaling, state->initial_primal_solution);

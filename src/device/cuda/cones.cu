@@ -165,6 +165,8 @@ void pdhcg_device_initialize_cone_scaling_and_primal(pdhg_solver_state_t *state)
         initialize_affine_scaling_kernel<<<(state->num_constraints + THREADS_PER_BLOCK - 1) / THREADS_PER_BLOCK,
                                            THREADS_PER_BLOCK>>>(
             state->constraint_rescaling, state->affine_cones.coordinate_rescaling, state->num_constraints);
+    if (state->has_primal_start)
+        return;
     const cone_runtime_t *cones = &state->cones;
     for (int b = 0; b < cones->num_buckets; ++b)
     {

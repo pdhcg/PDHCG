@@ -35,6 +35,8 @@ void pdhcg_device_initialize_cone_scaling_and_primal(pdhg_solver_state_t *state)
             state->affine_cones.coordinate_rescaling[row] = 1.0 / state->constraint_rescaling[row];
     }
 
+    if (state->has_primal_start)
+        return;
     const double INV_SQRT2 = 0.7071067811865475;
     const cone_runtime_t *cones = &state->cones;
     for (int b = 0; b < cones->num_buckets; ++b)

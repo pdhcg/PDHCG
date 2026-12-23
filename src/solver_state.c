@@ -631,6 +631,17 @@ static void collect_plain_cone_blocks(cone_blocks_t *plain,
     }
 }
 
+/* The start also carries the values of fixed cone entries, which alone are no start. */
+static bool has_primal_start(const qp_problem_t *problem, grid_context_t *grid_context)
+{
+    double given = 0.0;
+    for (int j = 0; problem->primal_start && j < problem->num_variables; ++j)
+        if (problem->primal_start[j] != 0.0 && !(problem->cones.is_fixed && problem->cones.is_fixed[j]))
+            given = 1.0;
+    pdhcg_all_reduce_scalar(grid_context, &given, PDHCG_OP_MAX, PDHCG_SCOPE_GLOBAL, false);
+    return given > 0.0;
+}
+
 static void initialize_cone_runtime(pdhg_solver_state_t *state, const qp_problem_t *working_problem)
 {
     memset(&state->cones, 0, sizeof(state->cones));
@@ -985,6 +996,7 @@ pdhg_solver_state_t *initialize_solver_state(const pdhg_parameters_t *params,
     }
 
     state->num_original_variables = working_problem->num_original_variables;
+    state->has_primal_start = has_primal_start(working_problem, grid_context);
     initialize_cone_runtime(state, working_problem);
     if (state->has_variable_cones)
     {
