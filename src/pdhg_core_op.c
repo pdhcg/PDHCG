@@ -1386,6 +1386,23 @@ void compute_fixed_point_error(pdhg_solver_state_t *state)
     }
 }
 
+/* Norm of a vector spread over the tiles along `scope`. */
+static double
+reduced_norm(pdhg_solver_state_t *state, const double *x, int n, norm_type_t norm_type, pdhcg_comm_scope_t scope)
+{
+    double norm;
+    if (norm_type == NORM_TYPE_L_INF)
+    {
+        norm = get_vector_inf_norm(state->blas_handle, n, x);
+        pdhcg_all_reduce_scalar(state->grid_context, &norm, PDHCG_OP_MAX, scope, false);
+        return norm;
+    }
+    DEVICE_CHECK(pdhcg_device_nrm2(state->blas_handle, n, x, 1, &norm));
+    norm *= norm;
+    pdhcg_all_reduce_scalar(state->grid_context, &norm, PDHCG_OP_SUM, scope, false);
+    return sqrt(norm);
+}
+
 void compute_residual(pdhg_solver_state_t *state, norm_type_t optimality_norm)
 {
     double linear_absolute_primal_residual = 0.0;
@@ -1582,65 +1599,34 @@ void compute_residual(pdhg_solver_state_t *state, norm_type_t optimality_norm)
             (state->constraint_bound_rescaling * state->objective_vector_rescaling) +
         state->objective_constant;
 
-    double relative_primal_dominator = 1.0 + state->constraint_bound_norm;
-    state->relative_primal_residual = linear_absolute_primal_residual / relative_primal_dominator;
+    double primal_size = state->constraint_bound_norm;
+    double dual_size = state->objective_vector_norm;
+    double objective_size = fabs(state->primal_objective_value) + fabs(state->dual_objective_value);
+    if (state->problem_type != LP)
+    {
+        double *Qx = state->quadratic_objective_term->primal_obj_product;
+        pdhcg_device_element_wise_mul_inplace(
+            state->primal_product, state->constraint_rescaling, state->num_constraints);
+        pdhcg_device_recover_primal_obj_dual_product(
+            state->dual_product, Qx, state->variable_rescaling, state->num_variables);
+        double Ax_norm =
+            reduced_norm(state, state->primal_product, state->num_constraints, optimality_norm, PDHCG_SCOPE_COL);
+        double Qx_norm = reduced_norm(state, Qx, state->num_variables, optimality_norm, PDHCG_SCOPE_ROW);
+        double Ay_norm =
+            reduced_norm(state, state->dual_product, state->num_variables, optimality_norm, PDHCG_SCOPE_ROW);
+        primal_size = fmax(primal_size, Ax_norm / state->constraint_bound_rescaling);
+        dual_size = fmax(dual_size, fmax(Qx_norm, Ay_norm) / state->objective_vector_rescaling);
+        objective_size = fmax(fabs(state->primal_objective_value), fabs(state->dual_objective_value));
+    }
+
+    state->relative_primal_residual = linear_absolute_primal_residual / (1.0 + primal_size);
     if (optimality_norm == NORM_TYPE_L_INF)
         state->relative_primal_residual = fmax(state->relative_primal_residual, power_cone_relative_violation);
     else
         state->relative_primal_residual = hypot(state->relative_primal_residual, power_cone_relative_violation);
-
-    double relative_dual_dominator;
-    if (state->problem_type == LP)
-    {
-        relative_dual_dominator = 1.0 + state->objective_vector_norm;
-    }
-    else
-    {
-        pdhcg_device_recover_primal_obj_dual_product(state->dual_product,
-                                                     state->quadratic_objective_term->primal_obj_product,
-                                                     state->variable_rescaling,
-                                                     state->num_variables);
-        double qx_norm;
-        if (optimality_norm == NORM_TYPE_L_INF)
-        {
-            qx_norm = get_vector_inf_norm(
-                state->blas_handle, state->num_variables, state->quadratic_objective_term->primal_obj_product);
-            pdhcg_all_reduce_scalar(state->grid_context, &qx_norm, PDHCG_OP_MAX, PDHCG_SCOPE_ROW, false);
-        }
-        else
-        {
-            DEVICE_CHECK(pdhcg_device_nrm2(state->blas_handle,
-                                           state->num_variables,
-                                           state->quadratic_objective_term->primal_obj_product,
-                                           1,
-                                           &qx_norm));
-            qx_norm *= qx_norm;
-            pdhcg_all_reduce_scalar(state->grid_context, &qx_norm, PDHCG_OP_SUM, PDHCG_SCOPE_ROW, false);
-            qx_norm = sqrt(qx_norm);
-        }
-        double Ay_norm;
-        if (optimality_norm == NORM_TYPE_L_INF)
-        {
-            Ay_norm = get_vector_inf_norm(state->blas_handle, state->num_variables, state->dual_product);
-            pdhcg_all_reduce_scalar(state->grid_context, &Ay_norm, PDHCG_OP_MAX, PDHCG_SCOPE_ROW, false);
-        }
-        else
-        {
-            DEVICE_CHECK(pdhcg_device_nrm2(state->blas_handle, state->num_variables, state->dual_product, 1, &Ay_norm));
-            Ay_norm *= Ay_norm;
-            pdhcg_all_reduce_scalar(state->grid_context, &Ay_norm, PDHCG_OP_SUM, PDHCG_SCOPE_ROW, false);
-            Ay_norm = sqrt(Ay_norm);
-        }
-        relative_dual_dominator = 1.0 +
-            fmax(state->objective_vector_norm,
-                 fmax(qx_norm / state->objective_vector_rescaling, Ay_norm / state->objective_vector_rescaling));
-    }
-    state->relative_dual_residual = state->absolute_dual_residual / relative_dual_dominator;
-
+    state->relative_dual_residual = state->absolute_dual_residual / (1.0 + dual_size);
     state->objective_gap = fabs(state->primal_objective_value - state->dual_objective_value);
-
-    state->relative_objective_gap =
-        state->objective_gap / (1.0 + fabs(state->primal_objective_value) + fabs(state->dual_objective_value));
+    state->relative_objective_gap = state->objective_gap / (1.0 + objective_size);
 }
 
 pdhcg_result_t *create_result_from_state(pdhg_solver_state_t *state, const qp_problem_t *original_problem)

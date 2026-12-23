@@ -185,6 +185,34 @@ def test_sparse_diagonal_middle_matches_vector(solver_device):
                  solve(solver_device, r, a, c, b, d=sp.diags(d).tocsr())[0])
 
 
+@pytest.mark.parametrize("norm", ["linf", "l2"])
+@pytest.mark.parametrize("quadratic", [True, False])
+def test_relative_residuals(solver_device, quadratic, norm):
+    # Sizes for a QP: max(|b|, |Ax|) and max(|p|, |d|); for an LP: |b| and |p| + |d|.
+    matrix = np.array([[1.0, 2.0, 0.0], [0.0, 1.0, -1.0]])
+    lower, upper = np.array([3.0, -np.inf]), np.array([3.0, 40.0])
+    model = configure(Model(
+        objective_vector=[1.0, 2.0, -9.0], constraint_matrix=matrix,
+        constraint_lower_bound=lower, constraint_upper_bound=upper,
+        objective_matrix=sp.diags([0.4, 0.1, 0.01]).tocsr() if quadratic else None,
+        variable_lower_bound=np.zeros(3), variable_upper_bound=np.full(3, 100.0),
+    ), iteration_limit=30)
+    model.setParam("OptimalityNorm", norm)
+    model.optimize(device=solver_device)
+
+    def size(vector):
+        return np.linalg.norm(vector, np.inf if norm == "linf" else 2)
+
+    activity = matrix @ model.X
+    residual = size(activity - np.clip(activity, lower, upper))
+    bounds, objectives = size([3.0, 40.0]), [abs(model.ObjVal), abs(model.DualObj)]
+    assert residual > 0 and size(activity) > bounds
+    rows = max(bounds, size(activity)) if quadratic else bounds
+    objective = max(objectives) if quadratic else sum(objectives)
+    assert model.RelPrimalResidual == pytest.approx(residual / (1 + rows), rel=1e-6)
+    assert model.RelGap == pytest.approx(abs(model.ObjVal - model.DualObj) / (1 + objective), rel=1e-6)
+
+
 @pytest.mark.parametrize("rows", [0, 1])
 @pytest.mark.parametrize("cost, weight", [(1e3, 1.0), (1e6, 1.0), (1.0, 1e-4)])
 def test_diagonal_without_active_rows(solver_device, cost, weight, rows):
