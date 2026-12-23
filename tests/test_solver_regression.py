@@ -177,3 +177,51 @@ def test_unbounded_qp(solver_device):
     assert model.Status == "DUAL_INFEASIBLE"
     assert model.PrimalRayLinObj < 0
     assert model.MaxPrimalRayInfeas / -model.PrimalRayLinObj <= model.getParam("InfeasibleTol")
+
+
+@pytest.mark.parametrize("feasible", [True, False], ids=["feasible", "infeasible"])
+@pytest.mark.parametrize("place", ["bound", "row"])
+def test_certificate_with_large_bounds(solver_device, place, feasible):
+    # min t with t = x, x >= 2e10, or with t - x >= 2e10, 0 <= x <= 1. The infeasible version adds t <= 1e10.
+    size = 2e10
+    rows = place == "row"
+    model = configure(Model(
+        objective_vector=[0.0, 1.0], constraint_matrix=sp.csr_matrix([[-1.0, 1.0]]),
+        constraint_lower_bound=[size if rows else 0.0], constraint_upper_bound=[np.inf if rows else 0.0],
+        variable_lower_bound=[0.0 if rows else size, -np.inf],
+        variable_upper_bound=[1.0 if rows else np.inf, np.inf if feasible else size / 2],
+    ))
+    model.setParam("iteration_limit", 20000)
+    model.optimize(device=solver_device)
+    if feasible:
+        # A zero row bound makes the tolerance absolute, finer than a double at this size.
+        assert model.Status == "OPTIMAL" if rows else model.Status in ("OPTIMAL", "ITERATION_LIMIT")
+        assert model.ObjVal == pytest.approx(size, rel=1e-6)
+    else:
+        assert model.Status == "PRIMAL_INFEASIBLE"
+
+
+@pytest.mark.parametrize("bounded", [True, False], ids=["bounded", "unbounded"])
+def test_lp_certificate_with_large_costs(solver_device, bounded):
+    # min -2e10 x over 0 <= x <= 1, or over x >= 0.
+    model = configure(Model(
+        objective_vector=[-2e10], constraint_matrix=sp.csr_matrix([[1.0]]),
+        constraint_lower_bound=[0.0], constraint_upper_bound=[1.0 if bounded else np.inf],
+    ))
+    model.setParam("iteration_limit", 20000)
+    model.optimize(device=solver_device)
+    assert model.Status == ("OPTIMAL" if bounded else "DUAL_INFEASIBLE")
+    if bounded:
+        assert model.ObjVal == pytest.approx(-2e10, rel=1e-6)
+
+
+def test_qp_certificate_with_large_costs(solver_device):
+    # min x^2 + 0.5 x y + y^2 - 2e10 x, with (x, y) = 2e10 (8, -2) / 15.
+    model = configure(Model(
+        objective_vector=[-2e10, 0.0], objective_matrix=sp.csr_matrix([[2.0, 0.5], [0.5, 2.0]]),
+        constraint_matrix=sp.csr_matrix([[1.0, 1.0]]),
+    ))
+    model.setParam("iteration_limit", 20000)
+    model.optimize(device=solver_device)
+    assert model.Status == "OPTIMAL"
+    np.testing.assert_allclose(model.X, np.array([8.0, -2.0]) * 2e10 / 15, rtol=1e-6)

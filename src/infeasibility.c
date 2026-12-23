@@ -28,6 +28,10 @@ limitations under the License.
    cone violation means a projection failed outright (GitHub issue #20). */
 #define CONE_CHECK_TOLERANCE 1e-6
 
+/* residual / objective carries units: once bounds or costs exceed 1 / tolerance, it accepts any ray. A ray must also
+   satisfy its own constraints to this accuracy, relative to its size. */
+#define RAY_ACCURACY 1e-6
+
 static bool has_affine_cones(const pdhg_solver_state_t *state)
 {
     /* Include the global count so all MPI ranks take the same collective path. */
@@ -430,12 +434,14 @@ static void evaluate_candidates(pdhg_solver_state_t *state, double tolerance)
     }
 
     /* The collectives inside run on every rank: the reduced tests are global. */
+    const double accuracy = fmax(tolerance, RAY_ACCURACY);
     if (certificate_meets_tolerance(state->max_dual_ray_infeasibility, state->dual_ray_objective, tolerance) &&
-        !dual_ray_in_dual_cones(state, conic_rows))
+        (dual_slack_norm > accuracy * scaling_factor || !dual_ray_in_dual_cones(state, conic_rows)))
         state->max_dual_ray_infeasibility = INFINITY;
     if (certificate_meets_tolerance(
             state->max_primal_ray_infeasibility, -state->primal_ray_linear_objective, tolerance) &&
-        !primal_ray_in_cones(state, conic_rows, primal_ray_inf_norm))
+        (state->max_primal_ray_infeasibility * state->constraint_bound_rescaling > accuracy ||
+         !primal_ray_in_cones(state, conic_rows, primal_ray_inf_norm)))
         state->max_primal_ray_infeasibility = INFINITY;
 }
 
