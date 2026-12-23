@@ -19,8 +19,9 @@ limitations under the License.
 #include "cone_dispatch.h"
 #include "cone_utils.h"
 #include "device_cones.h"
-#include "device_kernels.h"
+#include "device_dual_block.h"
 #include "device_fused.h"
+#include "device_kernels.h"
 #include "device_scaling.h"
 #include "distributed_conic.h"
 #include "internal_types.h"
@@ -39,6 +40,10 @@ limitations under the License.
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
+
+/* Limits of the exact dual block: rows of R and A, and entries of its dense system per nonzero of the problem. */
+#define DUAL_BLOCK_MAX_SIZE 2000
+#define DUAL_BLOCK_MAX_FILL 4
 
 int get_global_n(pdhg_solver_state_t *state)
 {
@@ -331,6 +336,28 @@ static void free_split_context(split_context_t *split)
         if (buffers[i])
             DEVICE_CHECK(pdhcg_device_free(buffers[i]));
     free(split);
+}
+
+/* H = diagonal + R'MR on bounds and linear rows, with R and A short enough for one dense system per iteration. */
+static bool initialize_dual_block(pdhg_solver_state_t *state, const pdhg_parameters_t *params)
+{
+    const quadratic_objective_term_t *q = state->quadratic_objective_term;
+    if (!params->exact_dual_block || params->non_diagonal_quadratic_mode != NON_DIAGONAL_QUADRATIC_SPLIT ||
+        !quadratic_type_has_lowrank_component(q->quad_obj_type) || state->grid_context || state->has_variable_cones ||
+        state->affine_cones.num_blocks > 0)
+        return false;
+    int64_t size = (int64_t)q->num_rank_lowrank_obj + state->num_constraints;
+    int64_t entries = (int64_t)q->objective_lowrank_matrix->num_nonzeros + state->constraint_matrix->num_nonzeros +
+        state->num_variables;
+    if (size > DUAL_BLOCK_MAX_SIZE || size * size > DUAL_BLOCK_MAX_FILL * entries)
+        return false;
+    dual_block_context_t *block = pdhcg_device_dual_block_create(state);
+    if (!block)
+        return false;
+    state->inner_solver = (inner_solver_t *)safe_calloc(1, sizeof(inner_solver_t));
+    state->inner_solver->mode = INNER_SOLVER_DUAL_BLOCK;
+    state->inner_solver->dual_block = block;
+    return true;
 }
 
 static void initialize_inner_solver(pdhg_solver_state_t *state,
@@ -1017,8 +1044,11 @@ pdhg_solver_state_t *initialize_solver_state(const pdhg_parameters_t *params,
     DEVICE_CHECK(pdhcg_device_copy(
         state->reflected_primal_solution, state->initial_primal_solution, var_bytes, PDHCG_COPY_DEVICE_TO_DEVICE));
 
-    initialize_quadratic_term_information(state, params);
-    initialize_inner_solver(state, params, &working_problem->cones);
+    if (!initialize_dual_block(state, params))
+    {
+        initialize_quadratic_term_information(state, params);
+        initialize_inner_solver(state, params, &working_problem->cones);
+    }
 
     DEVICE_CHECK(pdhcg_device_allocate((void **)&state->ones_primal, state->num_variables * sizeof(double)));
     DEVICE_CHECK(pdhcg_device_allocate((void **)&state->ones_dual, state->num_constraints * sizeof(double)));
@@ -1045,7 +1075,10 @@ pdhg_solver_state_t *initialize_solver_state(const pdhg_parameters_t *params,
         printf("Problem Type: %s\n", problem_type_to_string(state->problem_type));
         printf("Quadratic Objective Matrix Type: %s\n",
                quad_obj_type_to_string(state->quadratic_objective_term->quad_obj_type));
-        if (state->quadratic_objective_term->quad_obj_type != PDHCG_NON_Q)
+        if (state->inner_solver->mode == INNER_SOLVER_DUAL_BLOCK)
+            printf("Exact Dual Block Size: %d\n",
+                   state->quadratic_objective_term->num_rank_lowrank_obj + state->num_constraints);
+        else if (state->quadratic_objective_term->quad_obj_type != PDHCG_NON_Q)
         {
             printf("Quadratic Objective Norm Estimate: %.3e\n", state->quadratic_objective_term->norm);
             printf("Quadratic Objective Minimum Eigenvalue Estimate: %.3e\n",
@@ -1086,7 +1119,10 @@ void pdhg_solver_state_free(pdhg_solver_state_t *state)
     }
 
     if (state->inner_solver)
+    {
         pdhcg_device_fused_destroy(state->inner_solver->fused_context);
+        pdhcg_device_dual_block_destroy(state->inner_solver->dual_block);
+    }
 
     if (state->d_primal_step_size)
         DEVICE_CHECK(pdhcg_device_free(state->d_primal_step_size));

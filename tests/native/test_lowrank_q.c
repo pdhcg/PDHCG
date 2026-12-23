@@ -19,7 +19,7 @@ limitations under the License.
 #include <math.h>
 #include <stdio.h>
 
-static int solve_split_case(int with_sparse_q)
+static int solve_split_case(int with_sparse_q, bool exact_dual_block)
 {
     static const int a_row[] = {0, 0};
     static const int r_row[] = {0, 2};
@@ -56,6 +56,7 @@ static int solve_split_case(int with_sparse_q)
     set_default_parameters(&parameters);
     parameters.verbose = 0;
     parameters.non_diagonal_quadratic_mode = NON_DIAGONAL_QUADRATIC_SPLIT;
+    parameters.exact_dual_block = exact_dual_block;
     parameters.termination_criteria.eps_optimal_relative = 1e-7;
     parameters.termination_criteria.eps_feasible_relative = 1e-7;
     parameters.termination_criteria.time_sec_limit = 10.0;
@@ -74,7 +75,8 @@ static int solve_split_case(int with_sparse_q)
 
 int main(void)
 {
-    int pass = solve_split_case(0) && solve_split_case(1);
+    int pass = solve_split_case(0, false) && solve_split_case(1, false) && solve_split_case(0, true) &&
+        solve_split_case(1, true);
     printf("%s\n", pass ? "PASS" : "FAIL");
     return pass ? 0 : 1;
 }

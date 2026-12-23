@@ -60,6 +60,7 @@ _PARAM_ALIAS = {
     # reflection
     "ReflectionCoeff": "reflection_coefficient",
     "NonDiagonalQuadraticMode": "non_diagonal_quadratic_mode",
+    "ExactDualBlock": "exact_dual_block",
     # termination criteria
     "OptimalityNorm": "optimality_norm",
     # singular value estimation (power method)

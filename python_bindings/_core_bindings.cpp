@@ -316,6 +316,7 @@ static py::dict get_default_params_py()
 
     // non-diagonal quadratic objective update
     d["non_diagonal_quadratic_mode"] = p.non_diagonal_quadratic_mode == NON_DIAGONAL_QUADRATIC_INNER ? "inner" : "split";
+    d["exact_dual_block"] = p.exact_dual_block;
 
     // feasiblity polishing
     d["feasibility_polishing"] = p.feasibility_polishing;
@@ -436,6 +437,7 @@ static void parse_params_from_python(py::object params_obj, pdhg_parameters_t *p
     // reflection
     getf("reflection_coefficient", p->reflection_coefficient);
     get_non_diagonal_quadratic_mode("non_diagonal_quadratic_mode", p->non_diagonal_quadratic_mode);
+    getb("exact_dual_block", p->exact_dual_block);
 
     // Feasibility Polishing
     getb("feasibility_polishing", p->feasibility_polishing);

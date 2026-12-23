@@ -209,6 +209,7 @@ extern "C"
         bool feasibility_polishing;
         norm_type_t optimality_norm;
         non_diagonal_quadratic_mode_t non_diagonal_quadratic_mode;
+        bool exact_dual_block;
         inner_solver_parameters_t inner_solver_parameters;
         bool presolve;
         bool diag_jacobi_precond;

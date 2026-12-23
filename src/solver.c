@@ -120,7 +120,7 @@ pdhcg_result_t *optimize(const pdhg_parameters_t *input_params, const qp_problem
         if (state->termination_reason != TERMINATION_REASON_UNSPECIFIED)
             break;
 
-        bool do_restart =
+        bool do_restart = state->inner_solver->mode != INNER_SOLVER_DUAL_BLOCK &&
             should_do_adaptive_restart(state, &params->restart_params, params->termination_evaluation_frequency);
         int iterations = params->termination_criteria.iteration_limit - state->total_count;
         int interval = check_interval(state->total_count, params->termination_evaluation_frequency);

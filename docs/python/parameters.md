@@ -53,6 +53,7 @@ thread configuration are documented under [devices](../devices.md).
 | `UseConePreservingScaling` | `use_cone_preserving_scaling` | bool | True | Use one scaling value per cone block |
 | `ReflectionCoeff` | `reflection_coefficient` | float | 1.0 | Reflection coefficient |
 | `NonDiagonalQuadraticMode` | `non_diagonal_quadratic_mode` | str | "split" | Non-diagonal Q update: "split" or "inner" |
+| `ExactDualBlock` | `exact_dual_block` | bool | True | [Exact dual block](../algorithm.md#exact-dual-block) for a diagonal plus low-rank Q |
 
 ### Restarts
 

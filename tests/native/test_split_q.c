@@ -25,6 +25,7 @@ static pdhcg_result_t *solve_with_mode(qp_problem_t *problem, non_diagonal_quadr
     set_default_parameters(&parameters);
     parameters.verbose = 0;
     parameters.non_diagonal_quadratic_mode = mode;
+    parameters.exact_dual_block = false;
     parameters.termination_criteria.iteration_limit = 1000000;
     parameters.termination_criteria.eps_optimal_relative = 1e-8;
     parameters.termination_criteria.eps_feasible_relative = 1e-8;

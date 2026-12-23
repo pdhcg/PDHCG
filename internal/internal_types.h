@@ -83,8 +83,11 @@ typedef enum
 {
     INNER_SOLVER_DIRECT = 0,
     INNER_SOLVER_INNER_LOOP,
-    INNER_SOLVER_SPLIT
+    INNER_SOLVER_SPLIT,
+    INNER_SOLVER_DUAL_BLOCK
 } inner_solver_mode_t;
+
+typedef struct dual_block_context_s dual_block_context_t;
 
 /* Split update, Q = D + G with D diagonal in the prox and G lifted with w (docs/algorithm.md):
        x+ = proj( (x/tau - (c + G w - A'y)) / (1/tau + D) )
@@ -137,6 +140,7 @@ typedef struct
 {
     inner_solver_mode_t mode;
     split_context_t *split;
+    dual_block_context_t *dual_block;
     bb_step_size_t *bb_step_size;
     fused_context_t *fused_context;
     double *primal_buffer;

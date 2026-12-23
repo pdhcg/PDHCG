@@ -18,8 +18,9 @@ limitations under the License.
 #include "cone_dispatch.h"
 #include "cone_kernel_ops.h"
 #include "device_cones.h"
-#include "device_kernels.h"
+#include "device_dual_block.h"
 #include "device_fused.h"
+#include "device_kernels.h"
 #include "distributed_conic.h"
 #include "distributed_interface.h"
 #include "internal_types.h"
@@ -1068,9 +1069,12 @@ void pdhg_iterations(pdhg_solver_state_t *state,
     if (iterations <= 0)
         return;
 
-    if (state->inner_solver->fused_context)
+    if (state->inner_solver->fused_context || state->inner_solver->dual_block)
     {
-        pdhcg_device_fused_execute(state, params, iterations);
+        if (state->inner_solver->dual_block)
+            pdhcg_device_dual_block_execute(state, iterations);
+        else
+            pdhcg_device_fused_execute(state, params, iterations);
         state->inner_count += iterations;
         state->total_count += iterations;
         state->is_this_major_iteration = true;
@@ -1200,6 +1204,8 @@ void perform_restart(pdhg_solver_state_t *state, const pdhg_parameters_t *params
 
 void initialize_step_size_and_primal_weight(pdhg_solver_state_t *state, const pdhg_parameters_t *params)
 {
+    if (state->inner_solver->mode == INNER_SOLVER_DUAL_BLOCK)
+        return;
     bool constraint_matrix_is_zero = state->constraint_matrix->num_nonzeros == 0;
     double has_nonzero_tile = constraint_matrix_is_zero ? 0.0 : 1.0;
     pdhcg_all_reduce_scalar(state->grid_context, &has_nonzero_tile, PDHCG_OP_MAX, PDHCG_SCOPE_GLOBAL, false);
@@ -1305,6 +1311,8 @@ void sync_step_sizes_to_device(pdhg_solver_state_t *state)
 
 void compute_fixed_point_error(pdhg_solver_state_t *state)
 {
+    if (state->inner_solver->mode == INNER_SOLVER_DUAL_BLOCK)
+        return; /* delta_*_solution already holds the last step */
     /* reflected - old_current = 2 * (reflected - candidate), also after Halpern. */
     pdhcg_device_compute_delta_solution(state->pdhg_primal_solution,
                                         state->reflected_primal_solution,

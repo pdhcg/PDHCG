@@ -265,6 +265,37 @@ $$
 Thus each base iteration combines a quadratic proximal solve, products with
 $A,A^\top,F,F^\top$, and projections onto the row bounds and cone blocks.
 
+### Exact dual block
+
+On a single CPU or GPU, `split` solves for all multipliers at once when
+$Q\succeq0$ is diagonal, $D\succeq0$, $R$ and $A$ have few rows, and there are
+no cones. With $\hat R=D^{1/2}R$ and a slack for each row,
+$Ax=s\in\mathcal B$, let
+
+$$
+K=\begin{bmatrix}\hat R&0\\-A&I\end{bmatrix},\qquad
+J=\begin{bmatrix}I&0\\0&0\end{bmatrix}.
+$$
+
+One iteration on $\xi=(x,s)$ and $\nu=(u,y)$, before over-relaxation, is
+
+$$
+\begin{aligned}
+\xi^{k+1}&=\underset{x\in\mathcal X,\;s\in\mathcal B}{\arg\min}\;
+ \left\{c^\top x+\tfrac12x^\top Qx+\langle K^\top\nu^k,\xi\rangle
+ +\tfrac12\|\xi-\xi^k\|_{T^{-1}}^2\right\},\\
+\nu^{k+1}&=\nu^k+(J+KTK^\top)^{-1}
+ \left(K(2\xi^{k+1}-\xi^k)-J\nu^k\right).
+\end{aligned}
+$$
+
+No step condition ties the diagonal matrix $T\succ0$ to $\|H\|$ or $\|A\|$. It
+is proportional to $1/H_{ii}$, with small steps for the variables at their
+bounds. It changes only a few times per solve, and only then is $J+KTK^\top$
+factorized again.
+[`ExactDualBlock`](python/parameters.md#scaling-and-quadratic-updates) turns this
+off.
+
 ## Cone-preserving scaling
 
 The default scaling broadcasts one positive scale over each variable or affine

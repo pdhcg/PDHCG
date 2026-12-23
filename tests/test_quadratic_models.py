@@ -185,6 +185,29 @@ def test_sparse_diagonal_middle_matches_vector(solver_device):
                  solve(solver_device, r, a, c, b, d=sp.diags(d).tocsr())[0])
 
 
+@pytest.mark.parametrize("features, density", [(8, 1.0), (120, 0.02)])
+def test_exact_dual_block_matches_split(solver_device, features, density):
+    # L2-SVM dual: 0.5 (|Z x|^2 + |x|^2) - 1^T x, y^T x = 0, x >= 0.
+    rng = np.random.default_rng(7)
+    labels = np.where(rng.random(1500) < 0.5, 1.0, -1.0)
+    z = labels * (rng.standard_normal((features, 1500)) + 0.3 * labels)
+    z = sp.csr_matrix(z * (rng.random(z.shape) < density))
+    results = []
+    for exact in (True, False):
+        model = configure(Model(
+            objective_vector=-np.ones(1500), constraint_matrix=labels[None, :],
+            constraint_lower_bound=[0.0], constraint_upper_bound=[0.0],
+            objective_matrix=sp.identity(1500, format="csr"), objective_matrix_low_rank=z,
+            variable_lower_bound=np.zeros(1500),
+        ), tolerance=1e-7)
+        model.setParam("ExactDualBlock", exact)
+        model.optimize(device=solver_device)
+        assert model.Status == "OPTIMAL"
+        results.append(model)
+    assert_close(results[0].X, results[1].X)
+    assert results[0].IterCount <= 400
+
+
 @pytest.mark.parametrize("norm", ["linf", "l2"])
 @pytest.mark.parametrize("quadratic", [True, False])
 def test_relative_residuals(solver_device, quadratic, norm):

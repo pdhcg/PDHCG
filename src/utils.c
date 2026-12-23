@@ -435,6 +435,7 @@ void set_default_parameters(pdhg_parameters_t *params)
     params->feasibility_polishing = false;
     params->reflection_coefficient = 1.0;
     params->non_diagonal_quadratic_mode = NON_DIAGONAL_QUADRATIC_SPLIT;
+    params->exact_dual_block = true;
     params->presolve = false;
 
     params->sv_max_iter = 5000;
@@ -562,6 +563,7 @@ void print_initial_info(const pdhg_parameters_t *params, const qp_problem_t *pro
     }
     if (params->non_diagonal_quadratic_mode == NON_DIAGONAL_QUADRATIC_INNER)
         printf("  non_diag_q_mode    : inner\n");
+    PRINT_DIFF_BOOL("exact_dual_block", params->exact_dual_block, default_params.exact_dual_block);
 
     PRINT_DIFF_INT("curtis_reid_iter", params->curtis_reid_iterations, default_params.curtis_reid_iterations);
     PRINT_DIFF_INT("num_threads", params->num_threads, default_params.num_threads);
