@@ -17,7 +17,6 @@ limitations under the License.
 
 #include "device_scaling.h"
 #include "cone_utils.h"
-#include "solver_state.h"
 #include "utils.h"
 #include <float.h>
 #include <math.h>
@@ -642,22 +641,15 @@ void pdhcg_device_rescale_problem(const pdhg_parameters_t *params,
     }
     if (has_scaling)
         finalize_quadratic_rescaling(state);
-    if (term->quad_obj_type == PDHCG_DIAG_Q)
+    if (has_scaling && term->quad_obj_type == PDHCG_DIAG_Q)
     {
-        const CsrComponent *Q = device_problem->objective_sparse_matrix;
-        const int variable_start = get_n_start(state->grid_context);
         const double multiplier = state->objective_vector_rescaling / state->constraint_bound_rescaling;
 #pragma omp parallel for if (num_vars > 4096)
         for (int variable = 0; variable < num_vars; ++variable)
         {
-            int row = variable_start + variable;
-            if (!Q || !Q->row_ptr || Q->row_ptr[row] == Q->row_ptr[row + 1])
-                continue;
-            double value = term->diagonal_objective_matrix[variable];
-            if (has_scaling)
-                value = apply_accumulated_scaling(
-                    value, state->variable_rescaling[variable], state->variable_rescaling[variable], multiplier);
-            term->diagonal_objective_matrix[variable] = value + SCALING_EPSILON;
+            double factor = state->variable_rescaling[variable];
+            term->diagonal_objective_matrix[variable] =
+                apply_accumulated_scaling(term->diagonal_objective_matrix[variable], factor, factor, multiplier);
         }
     }
     if (has_scaling)

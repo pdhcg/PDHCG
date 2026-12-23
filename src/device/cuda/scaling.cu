@@ -937,24 +937,17 @@ __global__ static void finalize_matrix_kernel(device_sparse_matrix_csr_t matrix,
     }
 }
 
-__global__ static void finalize_diagonal_kernel(
-    double *diagonal, const int *row_ptr, const double *variable_scale, double multiplier, int columns, int start)
+__global__ static void
+finalize_diagonal_kernel(double *diagonal, const double *variable_scale, double multiplier, int columns)
 {
     int column = blockIdx.x * blockDim.x + threadIdx.x;
     if (column >= columns)
         return;
-    int row = start + column;
-    if (row_ptr && row_ptr[row] < row_ptr[row + 1])
-    {
-        double factor = variable_scale[column];
-        diagonal[column] = apply_accumulated_scaling(diagonal[column], factor, factor, multiplier) + 1e-12;
-    }
-    else
-        diagonal[column] = 0.0;
+    double factor = variable_scale[column];
+    diagonal[column] = apply_accumulated_scaling(diagonal[column], factor, factor, multiplier);
 }
 
-static void
-finalize_quadratic(pdhg_solver_state_t *state, const qp_problem_t *device_problem, scaling_workspace_t *workspace)
+static void finalize_quadratic(pdhg_solver_state_t *state, scaling_workspace_t *workspace)
 {
     quadratic_objective_term_t *term = state->quadratic_objective_term;
     double multiplier = state->objective_vector_rescaling / state->constraint_bound_rescaling;
@@ -963,12 +956,7 @@ finalize_quadratic(pdhg_solver_state_t *state, const qp_problem_t *device_proble
     {
         if (state->num_variables)
             finalize_diagonal_kernel<<<vector_blocks(state->num_variables), SCALING_THREADS>>>(
-                term->diagonal_objective_matrix,
-                device_problem->objective_sparse_matrix ? device_problem->objective_sparse_matrix->row_ptr : NULL,
-                state->variable_rescaling,
-                multiplier,
-                state->num_variables,
-                pdhcg_get_variable_start(state->grid_context));
+                term->diagonal_objective_matrix, state->variable_rescaling, multiplier, state->num_variables);
         return;
     }
     {
@@ -1035,7 +1023,7 @@ void pdhcg_device_rescale_problem(const pdhg_parameters_t *params,
     state->objective_vector_rescaling = 1.0;
     if (params->bound_objective_rescaling)
         scale_bounds_and_objective(state);
-    finalize_quadratic(state, device_problem, &workspace);
+    finalize_quadratic(state, &workspace);
     char *fixed = NULL;
     if (device_problem->cones.is_fixed && columns)
     {

@@ -226,7 +226,7 @@ static void preprocessing(void)
     processed_qp_problem_t *processed = preprocess_qp_problem(&source, device, PDHCG_DIAG_Q, 2);
     double got[9];
     download(got, processed->diagonal_quad_objective, 3 * sizeof(double));
-    /* Preprocessing preserves raw values; regularization follows scaling. */
+    /* Preprocessing preserves raw values. */
     if (got[0] != scaled_value || got[1] != 0.0 || got[2] != 0.0 ||
         processed->objective_sparse_matrix != device->objective_sparse_matrix || values[1] != 1e-12)
         abort();
