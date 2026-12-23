@@ -99,7 +99,7 @@ def random_problem(seed, n=40, rank=6, rows=20):
     return sp.csr_matrix(r), a, rng.standard_normal(n), rng.standard_normal(rows)
 
 
-def solve(device, r, a, c, b, *, d=None, shift=1.0, q=None):
+def solve(device, r, a, c, b, *, d=None, shift=1.0, q=None, **params):
     """Solve with objective 0.5 x^T (shift I + Q + R^T D R) x + c^T x."""
     q = shift * sp.identity(c.size, format="csr") + (q if q is not None else 0)
     model = configure(Model(
@@ -110,6 +110,7 @@ def solve(device, r, a, c, b, *, d=None, shift=1.0, q=None):
         variable_lower_bound=np.full(c.size, -10.0), variable_upper_bound=np.full(c.size, 10.0),
     ), iteration_limit=20000)
     model.ModelSense = PDHCG.MINIMIZE
+    model.setParams(**params)
     model.optimize(device=device)
     assert model.Status == "OPTIMAL"
     return model.X, model.ObjVal
@@ -123,6 +124,13 @@ def test_identity_middle_matches_no_middle(solver_device):
     r, a, c, b = random_problem(seed=0)
     assert_close(solve(solver_device, r, a, c, b)[0],
                  solve(solver_device, r, a, c, b, d=np.ones(6))[0])
+
+
+@pytest.mark.parametrize("exact", [True, False])
+def test_zero_middle_drops_the_low_rank_term(solver_device, exact):
+    r, a, c, b = random_problem(seed=8)
+    assert_close(solve(solver_device, None, a, c, b)[0],
+                 solve(solver_device, r, a, c, b, d=np.zeros(6), ExactDualBlock=exact)[0])
 
 
 def test_diagonal_middle_matches_folded_r(solver_device):

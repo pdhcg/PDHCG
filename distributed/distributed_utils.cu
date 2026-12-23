@@ -690,8 +690,7 @@ qp_problem_t *partition_qp_problem(const qp_problem_t *global_qp,
 
     loc->objective_lowrank_middle_matrix = NULL;
     loc->objective_lowrank_middle_matrix_num_nonzeros = 0;
-    if (global_qp->objective_lowrank_middle_matrix && loc->num_rank_lowrank_obj > 0 &&
-        global_qp->objective_lowrank_middle_matrix_num_nonzeros > 0)
+    if (global_qp->objective_lowrank_middle_matrix && loc->num_rank_lowrank_obj > 0)
     {
         int k = loc->num_rank_lowrank_obj;
         int nnz = global_qp->objective_lowrank_middle_matrix_num_nonzeros;
