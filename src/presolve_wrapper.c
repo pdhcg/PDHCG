@@ -16,898 +16,581 @@ limitations under the License.
 
 #include "presolve_wrapper.h"
 #include "cone_utils.h"
+#include "pdhcg.h"
 #include "solver.h"
+#include "utils.h"
+#include <stdio.h>
 
-#ifdef PREFOS_AVAILABLE
-
-#include <PreFOS/PreFOS.h>
+#ifdef PDHCG_WITH_SPRUCE
 
 #include <limits.h>
 #include <math.h>
-#include <stdint.h>
-#include <stdio.h>
+#include <spruce/spruce.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 
+/* The problem in Spruce's form, with the arrays built for it. */
 typedef struct
 {
-    PreFOSProblemData problem;
-    int *owned_A_row_pointers;
-    int *owned_A_column_indices;
-    double *owned_A_values;
-    double *owned_constraint_lower;
-    double *owned_constraint_upper;
-    int *owned_Q_row_pointers;
-    int *owned_Q_column_indices;
-    double *owned_Q_values;
-    double *owned_D;
-} PreFOSInputAdapter;
+    SpruceProblem problem;
+    void *owned[32];
+    int num_owned;
+} spruce_input_t;
 
-#define PDHCG_INFINITY_SENTINEL 1e20
-
-static double normalize_lower_bound(double value)
+static void *own(spruce_input_t *input, size_t count, size_t size)
 {
-    return value <= -PDHCG_INFINITY_SENTINEL ? -INFINITY : value;
+    void *array = safe_calloc(count > 0 ? count : 1, size);
+    input->owned[input->num_owned++] = array;
+    return array;
 }
 
-static double normalize_upper_bound(double value)
+static void free_input(spruce_input_t *input)
 {
-    return value >= PDHCG_INFINITY_SENTINEL ? INFINITY : value;
+    for (int i = 0; i < input->num_owned; ++i)
+        free(input->owned[i]);
 }
 
-static double shifted_constraint_bound(double bound, double constant, int is_lower)
+static double absent_if_huge(double bound)
 {
-    if (isfinite(bound))
-        bound -= constant;
-    return is_lower ? normalize_lower_bound(bound) : normalize_upper_bound(bound);
+    return fabs(bound) >= 1e20 ? copysign(INFINITY, bound) : bound;
 }
 
-static void *allocate_array(size_t count, size_t element_size)
+/* Entry i of a cone in Spruce's order is entry slots[i] of PDHCG's block. */
+static void cone_slots(cone_type_t type, int v_dim, int *slots)
 {
-    if (count == 0)
-        return NULL;
-    if (element_size != 0 && count > SIZE_MAX / element_size)
-        return NULL;
-    return malloc(count * element_size);
+    int length = cone_length(type, v_dim);
+    /* SOC (t, x) and RSOC (u, v, x) end with their heads in PDHCG. */
+    int heads = type == CONE_STANDARD_SOC ? 1 : (type == CONE_ROTATED_SOC ? 2 : 0);
+    for (int i = 0; i < length; ++i)
+        slots[i] = i < heads ? length - heads + i : i - heads;
+    if (type == CONE_PSD) /* the lower triangle by rows, against by columns */
+        for (int row = 0, i = 0; row < v_dim; ++row)
+            for (int column = 0; column <= row; ++column)
+                slots[i++] = column * (2 * v_dim - column + 1) / 2 + row - column;
 }
 
-static PreFOSCsrMatrix csr_view(const CsrComponent *matrix, size_t rows, size_t cols, size_t nnz)
+/* Rows in Spruce's order: the linear ones, then those of the affine cones, cone by cone. */
+static int *spruce_rows(const qp_problem_t *problem, int *num_linear)
 {
-    PreFOSCsrMatrix view;
-    view.rows = rows;
-    view.cols = cols;
-    view.nnz = nnz;
-    view.values = matrix ? matrix->val : NULL;
-    view.column_indices = matrix ? matrix->col_ind : NULL;
-    view.row_pointers = matrix ? matrix->row_ptr : NULL;
+    const cone_blocks_t *cones = &problem->affine_cones;
+    int *order = (int *)safe_malloc(((size_t)problem->num_constraints + 1) * sizeof(int));
+    bool *in_cone = (bool *)safe_calloc((size_t)problem->num_constraints + 1, sizeof(bool));
+    int next = 0;
+    for (int c = 0; c < cones->num_cones; ++c)
+        for (int i = 0; i < cone_block_length(cones, c); ++i)
+            in_cone[cones->start_idx[c] + i] = true;
+    for (int row = 0; row < problem->num_constraints; ++row)
+        if (!in_cone[row])
+            order[next++] = row;
+    *num_linear = next;
+    for (int c = 0; c < cones->num_cones; ++c)
+    {
+        int length = cone_block_length(cones, c);
+        cone_slots(cones->type[c], cones->v_dim[c], order + next);
+        for (int i = 0; i < length; ++i)
+            order[next + i] += cones->start_idx[c];
+        next += length;
+    }
+    free(in_cone);
+    return order;
+}
+
+static SpruceSparse
+selected_rows(spruce_input_t *input, const CsrComponent *matrix, const int *selection, int rows, int columns)
+{
+    SpruceSparse view = {.rows = rows, .cols = columns};
+    if (rows == 0)
+        return view;
+    int64_t *row_start = (int64_t *)own(input, (size_t)rows + 1, sizeof(int64_t));
+    for (int i = 0; i < rows; ++i)
+        row_start[i + 1] = row_start[i] + matrix->row_ptr[selection[i] + 1] - matrix->row_ptr[selection[i]];
+    int32_t *column_indices = (int32_t *)own(input, (size_t)row_start[rows], sizeof(int32_t));
+    double *values = (double *)own(input, (size_t)row_start[rows], sizeof(double));
+    for (int i = 0; i < rows; ++i)
+    {
+        size_t count = (size_t)(row_start[i + 1] - row_start[i]);
+        if (count == 0)
+            continue;
+        memcpy(column_indices + row_start[i], matrix->col_ind + matrix->row_ptr[selection[i]], count * sizeof(int32_t));
+        memcpy(values + row_start[i], matrix->val + matrix->row_ptr[selection[i]], count * sizeof(double));
+    }
+    view.nnz = row_start[rows];
+    view.row_start = row_start;
+    view.col = column_indices;
+    view.val = values;
     return view;
 }
 
-static void free_input_adapter(PreFOSInputAdapter *adapter)
+static SpruceSparse input_matrix(spruce_input_t *input, const CsrComponent *matrix, int rows, int columns)
 {
-    size_t cone;
-    if (!adapter)
-        return;
-    for (cone = 0; cone < adapter->problem.n_cones; ++cone)
-        free(adapter->problem.cones[cone].indices);
-    free(adapter->problem.cones);
-    free(adapter->problem.box_indices);
-    free(adapter->problem.box_lower);
-    free(adapter->problem.box_upper);
-    free(adapter->owned_A_row_pointers);
-    free(adapter->owned_A_column_indices);
-    free(adapter->owned_A_values);
-    free(adapter->owned_constraint_lower);
-    free(adapter->owned_constraint_upper);
-    free(adapter->owned_Q_row_pointers);
-    free(adapter->owned_Q_column_indices);
-    free(adapter->owned_Q_values);
-    free(adapter->owned_D);
-    memset(adapter, 0, sizeof(*adapter));
+    SpruceSparse view = {.rows = rows, .cols = columns};
+    if (rows == 0)
+        return view;
+    int64_t *row_start = (int64_t *)own(input, (size_t)rows + 1, sizeof(int64_t));
+    for (int i = 0; i <= rows; ++i)
+        row_start[i] = matrix->row_ptr[i];
+    view.nnz = row_start[rows];
+    view.row_start = row_start;
+    view.col = matrix->col_ind;
+    view.val = matrix->val;
+    return view;
 }
 
-static int initialize_full_q(const qp_problem_t *source, PreFOSInputAdapter *adapter)
+/* Spruce wants the members of a cone free: a fixed one gets a row x_j = value after the rows of A. */
+static void
+add_fixed_rows(spruce_input_t *input, const qp_problem_t *source, int num_fixed, double *lower, double *upper)
 {
-    const CsrComponent *Q = source->objective_sparse_matrix;
-    size_t n = (size_t)source->num_variables;
-    size_t nnz =
-        source->objective_sparse_matrix_num_nonzeros > 0 ? (size_t)source->objective_sparse_matrix_num_nonzeros : 0;
-    int all_upper = 1;
-    int all_lower = 1;
-    int has_off_diagonal = 0;
-    size_t expanded_nnz = nnz;
-    size_t row;
-
-    adapter->problem.Q = csr_view(Q, n, n, nnz);
-    adapter->problem.q_storage = PREFOS_Q_FULL;
-    if (nnz == 0)
-        return 1;
-    if (!Q || !Q->row_ptr || !Q->col_ind || !Q->val)
-        return 0;
-
-    for (row = 0; row < n; ++row)
+    SpruceSparse *A = &input->problem.A;
+    size_t nnz = (size_t)A->nnz;
+    int64_t *row_start = (int64_t *)own(input, (size_t)A->rows + num_fixed + 1, sizeof(int64_t));
+    int32_t *columns = (int32_t *)own(input, nnz + num_fixed, sizeof(int32_t));
+    double *values = (double *)own(input, nnz + num_fixed, sizeof(double));
+    if (A->rows > 0)
+        memcpy(row_start, A->row_start, ((size_t)A->rows + 1) * sizeof(int64_t));
+    if (nnz > 0)
     {
-        int p;
-        for (p = Q->row_ptr[row]; p < Q->row_ptr[row + 1]; ++p)
-        {
-            int column = Q->col_ind[p];
-            if (column < 0 || (size_t)column >= n)
-                return 0;
-            if (column < (int)row)
-                all_upper = 0;
-            if (column > (int)row)
-                all_lower = 0;
-            if (column != (int)row)
-            {
-                has_off_diagonal = 1;
-                ++expanded_nnz;
-            }
-        }
+        memcpy(columns, A->col, nnz * sizeof(int32_t));
+        memcpy(values, A->val, nnz * sizeof(double));
     }
-
-    if (!has_off_diagonal || (!all_upper && !all_lower))
-        return 1;
-    if (expanded_nnz > (size_t)INT_MAX)
-        return 0;
-
-    adapter->owned_Q_row_pointers = (int *)calloc(n + 1, sizeof(int));
-    adapter->owned_Q_column_indices = (int *)allocate_array(expanded_nnz, sizeof(int));
-    adapter->owned_Q_values = (double *)allocate_array(expanded_nnz, sizeof(double));
-    if (!adapter->owned_Q_row_pointers ||
-        (expanded_nnz > 0 && (!adapter->owned_Q_column_indices || !adapter->owned_Q_values)))
-        return 0;
-
-    for (row = 0; row < n; ++row)
+    for (int j = 0; j < source->num_variables; ++j)
     {
-        int p;
-        for (p = Q->row_ptr[row]; p < Q->row_ptr[row + 1]; ++p)
-        {
-            int column = Q->col_ind[p];
-            ++adapter->owned_Q_row_pointers[row + 1];
-            if (column != (int)row)
-                ++adapter->owned_Q_row_pointers[(size_t)column + 1];
-        }
+        if (!source->cones.is_fixed[j])
+            continue;
+        lower[A->rows] = upper[A->rows] = source->primal_start ? source->primal_start[j] : 0.0;
+        columns[A->nnz] = j;
+        values[A->nnz] = 1.0;
+        row_start[++A->rows] = ++A->nnz;
     }
-    for (row = 0; row < n; ++row)
-        adapter->owned_Q_row_pointers[row + 1] += adapter->owned_Q_row_pointers[row];
-
-    {
-        int *next = (int *)allocate_array(n, sizeof(int));
-        if (n > 0 && !next)
-            return 0;
-        if (n > 0)
-            memcpy(next, adapter->owned_Q_row_pointers, n * sizeof(int));
-        for (row = 0; row < n; ++row)
-        {
-            int p;
-            for (p = Q->row_ptr[row]; p < Q->row_ptr[row + 1]; ++p)
-            {
-                int column = Q->col_ind[p];
-                int position = next[row]++;
-                adapter->owned_Q_column_indices[position] = column;
-                adapter->owned_Q_values[position] = Q->val[p];
-                if (column != (int)row)
-                {
-                    position = next[column]++;
-                    adapter->owned_Q_column_indices[position] = (int)row;
-                    adapter->owned_Q_values[position] = Q->val[p];
-                }
-            }
-        }
-        free(next);
-    }
-
-    adapter->problem.Q.rows = n;
-    adapter->problem.Q.cols = n;
-    adapter->problem.Q.nnz = expanded_nnz;
-    adapter->problem.Q.row_pointers = adapter->owned_Q_row_pointers;
-    adapter->problem.Q.column_indices = adapter->owned_Q_column_indices;
-    adapter->problem.Q.values = adapter->owned_Q_values;
-    return 1;
+    A->row_start = row_start;
+    A->col = columns;
+    A->val = values;
 }
 
-static int initialize_diagonal_d(const qp_problem_t *source, PreFOSInputAdapter *adapter)
+static void set_upper_triangle(spruce_input_t *input, const CsrComponent *Q, int n)
 {
-    const CsrComponent *middle = source->objective_lowrank_middle_matrix;
-    size_t rank = source->num_rank_lowrank_obj > 0 ? (size_t)source->num_rank_lowrank_obj : 0;
-    size_t row;
-
-    if (rank == 0)
-        return 1;
-    adapter->owned_D = (double *)allocate_array(rank, sizeof(double));
-    if (!adapter->owned_D)
-        return 0;
-
-    if (!middle || !middle->row_ptr || source->objective_lowrank_middle_matrix_num_nonzeros == 0)
+    SpruceSparse *upper = &input->problem.Q;
+    int64_t *row_start = (int64_t *)own(input, (size_t)n + 1, sizeof(int64_t));
+    int32_t *columns = (int32_t *)own(input, (size_t)Q->row_ptr[n], sizeof(int32_t));
+    double *values = (double *)own(input, (size_t)Q->row_ptr[n], sizeof(double));
+    for (int i = 0; i < n; ++i)
     {
-        for (row = 0; row < rank; ++row)
-            adapter->owned_D[row] = 1.0;
+        int64_t end = row_start[i];
+        for (int k = Q->row_ptr[i]; k < Q->row_ptr[i + 1]; ++k)
+            if (Q->col_ind[k] >= i)
+            {
+                columns[end] = Q->col_ind[k];
+                values[end++] = Q->val[k];
+            }
+        row_start[i + 1] = end;
     }
+    *upper = (SpruceSparse){n, n, row_start[n], row_start, columns, values};
+}
+
+/* False when M is not diagonal. */
+static bool set_lowrank_term(spruce_input_t *input, const qp_problem_t *source)
+{
+    const CsrComponent *M = source->objective_lowrank_middle_matrix;
+    int rank = source->num_rank_lowrank_obj;
+    double *weights = (double *)own(input, (size_t)rank, sizeof(double));
+    for (int i = 0; i < rank; ++i)
+    {
+        if (!M || !M->row_ptr)
+        {
+            weights[i] = 1.0;
+            continue;
+        }
+        for (int k = M->row_ptr[i]; k < M->row_ptr[i + 1]; ++k)
+        {
+            if (M->col_ind[k] == i)
+                weights[i] += M->val[k];
+            else if (M->val[k] != 0.0)
+                return false;
+        }
+    }
+    input->problem.R = input_matrix(input, source->objective_lowrank_matrix, rank, source->num_variables);
+    input->problem.D = weights;
+    return true;
+}
+
+/* The cones of the variables, or with `affine` those of the rows, whose members follow in order. */
+static const SpruceCone *input_cones(spruce_input_t *input, const cone_blocks_t *source, bool affine)
+{
+    static const SpruceConeType types[NUM_CONE_TYPES] = {[CONE_ROTATED_SOC] = SPRUCE_RSOC,
+                                                         [CONE_STANDARD_SOC] = SPRUCE_SOC,
+                                                         [CONE_EXPONENTIAL] = SPRUCE_EXP,
+                                                         [CONE_POWER] = SPRUCE_POW,
+                                                         [CONE_PSD] = SPRUCE_PSD};
+    size_t members = 0;
+    for (int c = 0; c < source->num_cones; ++c)
+        members += (size_t)cone_block_length(source, c);
+    SpruceCone *cones = (SpruceCone *)own(input, (size_t)source->num_cones, sizeof(SpruceCone));
+    int *index = affine ? NULL : (int *)own(input, members, sizeof(int));
+    for (int c = 0; c < source->num_cones; ++c)
+    {
+        cone_type_t type = source->type[c];
+        cones[c].type = types[type];
+        cones[c].dim = cone_block_length(source, c);
+        cones[c].order = type == CONE_PSD ? source->v_dim[c] : 0;
+        cones[c].alpha = type == CONE_POWER ? source->power_alpha[c] : 0.0;
+        if (affine)
+            continue;
+        cone_slots(type, source->v_dim[c], index);
+        for (int i = 0; i < cones[c].dim; ++i)
+            index[i] += source->start_idx[c];
+        cones[c].index = index;
+        index += cones[c].dim;
+    }
+    return cones;
+}
+
+static bool build_input(const qp_problem_t *source, spruce_input_t *input)
+{
+    int n = source->num_variables, num_fixed = 0, num_linear;
+    SpruceProblem *problem = &input->problem;
+    memset(input, 0, sizeof(*input));
+    problem->n = n;
+    problem->c = source->objective_vector;
+    problem->c0 = source->objective_constant;
+
+    double *bounds = (double *)own(input, 2 * (size_t)n, sizeof(double));
+    for (int j = 0; j < n; ++j)
+    {
+        bounds[j] = absent_if_huge(source->variable_lower_bound[j]);
+        bounds[n + j] = absent_if_huge(source->variable_upper_bound[j]);
+        num_fixed += source->cones.is_fixed && source->cones.is_fixed[j];
+    }
+    problem->col_lower = bounds;
+    problem->col_upper = bounds + n;
+
+    int *order = input->owned[input->num_owned++] = spruce_rows(source, &num_linear);
+    int num_affine = source->num_constraints - num_linear;
+    size_t rows = (size_t)num_linear + num_fixed;
+    double *sides = (double *)own(input, 2 * rows, sizeof(double));
+    for (int i = 0; i < num_linear; ++i)
+    {
+        sides[i] = absent_if_huge(source->constraint_lower_bound[order[i]]);
+        sides[rows + i] = absent_if_huge(source->constraint_upper_bound[order[i]]);
+    }
+    problem->row_lower = sides;
+    problem->row_upper = sides + rows;
+    if (num_affine == 0)
+        problem->A = input_matrix(input, source->constraint_matrix, num_linear, n);
     else
     {
-        memset(adapter->owned_D, 0, rank * sizeof(double));
-        for (row = 0; row < rank; ++row)
-        {
-            int p;
-            for (p = middle->row_ptr[row]; p < middle->row_ptr[row + 1]; ++p)
-            {
-                if (middle->col_ind[p] != (int)row)
-                    return -1;
-                adapter->owned_D[row] = middle->val[p];
-            }
-        }
+        double *offset = (double *)own(input, (size_t)num_affine, sizeof(double));
+        for (int i = 0; i < num_affine; ++i)
+            offset[i] = source->affine_cone_offset[order[num_linear + i]];
+        problem->A = selected_rows(input, source->constraint_matrix, order, num_linear, n);
+        problem->G = selected_rows(input, source->constraint_matrix, order + num_linear, num_affine, n);
+        problem->h = offset;
+        problem->n_affine = source->affine_cones.num_cones;
+        problem->affine = input_cones(input, &source->affine_cones, true);
     }
-    adapter->problem.D = adapter->owned_D;
-    return 1;
+    if (num_fixed > 0)
+        add_fixed_rows(input, source, num_fixed, sides, sides + rows);
+
+    if (source->objective_sparse_matrix_num_nonzeros > 0)
+        set_upper_triangle(input, source->objective_sparse_matrix, n);
+    if (source->cones.num_cones > 0)
+    {
+        problem->n_cones = source->cones.num_cones;
+        problem->cones = input_cones(input, &source->cones, false);
+    }
+    return source->num_rank_lowrank_obj == 0 || set_lowrank_term(input, source);
 }
 
-static int append_fixed_cone_rows(const qp_problem_t *source, PreFOSInputAdapter *adapter, int *prefos_rows)
+static SpruceOptions *create_options(const SpruceProblem *problem, const pdhg_parameters_t *params)
 {
-    const CsrComponent *A = source->constraint_matrix;
-    size_t original_rows = (size_t)source->num_constraints;
-    size_t original_nnz =
-        source->constraint_matrix_num_nonzeros > 0 ? (size_t)source->constraint_matrix_num_nonzeros : 0;
-    size_t fixed_count = 0;
-    int normalize_original_bounds = 0;
-    size_t variable;
-    size_t row;
-
-    if (source->cones.is_fixed)
-        for (variable = 0; variable < (size_t)source->num_variables; ++variable)
-            if (source->cones.is_fixed[variable])
-                ++fixed_count;
-
-    for (row = 0; row < original_rows; ++row)
-        if (source->affine_cone_offset[row] != 0.0 ||
-            normalize_lower_bound(source->constraint_lower_bound[row]) != source->constraint_lower_bound[row] ||
-            normalize_upper_bound(source->constraint_upper_bound[row]) != source->constraint_upper_bound[row])
-            normalize_original_bounds = 1;
-
-    if (fixed_count == 0 && !normalize_original_bounds)
+    SpruceOptions *options = spruce_options_create(SPRUCE_PRESET_FIRST_ORDER);
+    if (!options)
+        return NULL;
+    bool diagonal = true;
+    for (int i = 0; i < problem->Q.rows; ++i)
+        for (int64_t k = problem->Q.row_start[i]; k < problem->Q.row_start[i + 1]; ++k)
+            diagonal = diagonal && problem->Q.col[k] == i;
+    if (diagonal) /* and it stays diagonal, which the solver exploits */
+        spruce_options_set(options, "hessian_growth", 1.0);
+    if (problem->n_cones + problem->n_affine > 0) /* elimination costs iterations there */
     {
-        adapter->problem.A = csr_view(A, original_rows, (size_t)source->num_variables, original_nnz);
-        adapter->problem.constraint_lower = source->constraint_lower_bound;
-        adapter->problem.constraint_upper = source->constraint_upper_bound;
-        *prefos_rows = source->num_constraints;
-        return 1;
+        spruce_options_set(options, "rule_elimination", 0.0);
+        spruce_options_set(options, "rule_block_elimination", 0.0);
     }
-    if (original_rows + fixed_count > (size_t)INT_MAX || original_nnz + fixed_count > (size_t)INT_MAX)
-        return 0;
-    if (original_rows > 0 && (!A || !A->row_ptr))
-        return 0;
+    /* The multiplier of a face need not be one of the whole cone. */
+    spruce_options_set(options, "rule_cone_faces", 0.0);
+    if (params && params->num_threads > 0)
+        spruce_options_set(options, "threads", fmin(params->num_threads, 64.0));
+    return options;
+}
 
-    adapter->owned_A_row_pointers = (int *)calloc(original_rows + fixed_count + 1, sizeof(int));
-    adapter->owned_A_column_indices = (int *)allocate_array(original_nnz + fixed_count, sizeof(int));
-    adapter->owned_A_values = (double *)allocate_array(original_nnz + fixed_count, sizeof(double));
-    adapter->owned_constraint_lower = (double *)allocate_array(original_rows + fixed_count, sizeof(double));
-    adapter->owned_constraint_upper = (double *)allocate_array(original_rows + fixed_count, sizeof(double));
-    if (!adapter->owned_A_row_pointers ||
-        (original_nnz + fixed_count > 0 && (!adapter->owned_A_column_indices || !adapter->owned_A_values)) ||
-        !adapter->owned_constraint_lower || !adapter->owned_constraint_upper)
-        return 0;
-
-    if (original_rows > 0)
-    {
-        memcpy(adapter->owned_A_row_pointers, A->row_ptr, (original_rows + 1) * sizeof(int));
-        for (row = 0; row < original_rows; ++row)
+/* The entries at their new rows (NULL: the old ones) and columns; a symmetric matrix comes as its upper triangle. */
+static matrix_desc_t
+moved_matrix(const SpruceSparse *matrix, const int *row_position, const int *column_position, bool symmetric)
+{
+    size_t capacity = (size_t)matrix->nnz * (symmetric ? 2 : 1) + 1;
+    int *rows = (int *)safe_malloc(capacity * sizeof(int));
+    int *columns = (int *)safe_malloc(capacity * sizeof(int));
+    double *values = (double *)safe_malloc(capacity * sizeof(double));
+    int count = 0;
+    for (int i = 0; i < matrix->rows; ++i)
+        for (int64_t k = matrix->row_start[i]; k < matrix->row_start[i + 1]; ++k)
         {
-            adapter->owned_constraint_lower[row] =
-                shifted_constraint_bound(source->constraint_lower_bound[row], source->affine_cone_offset[row], 1);
-            adapter->owned_constraint_upper[row] =
-                shifted_constraint_bound(source->constraint_upper_bound[row], source->affine_cone_offset[row], 0);
+            int row = row_position ? row_position[i] : i, column = column_position[matrix->col[k]];
+            for (int copy = 0; copy < (symmetric && row != column ? 2 : 1); ++copy)
+            {
+                rows[count] = copy ? column : row;
+                columns[count] = copy ? row : column;
+                values[count++] = matrix->val[k];
+            }
         }
-    }
-    if (original_nnz > 0)
-    {
-        memcpy(adapter->owned_A_column_indices, A->col_ind, original_nnz * sizeof(int));
-        memcpy(adapter->owned_A_values, A->val, original_nnz * sizeof(double));
-    }
+    matrix_desc_t moved = {.m = matrix->rows, .n = matrix->cols, .fmt = matrix_coo};
+    moved.data.coo.nnz = count;
+    moved.data.coo.row_ind = rows;
+    moved.data.coo.col_ind = columns;
+    moved.data.coo.vals = values;
+    return moved;
+}
 
-    row = original_rows;
-    for (variable = 0; variable < (size_t)source->num_variables; ++variable)
+static void free_moved_matrix(matrix_desc_t *matrix)
+{
+    free((void *)matrix->data.coo.row_ind);
+    free((void *)matrix->data.coo.col_ind);
+    free((void *)matrix->data.coo.vals);
+}
+
+static cone_spec_t pdhcg_cone(const SpruceCone *cone)
+{
+    cone_spec_t spec = {.start_idx = -1, .v_dim = cone->dim - 2, .power_alpha = cone->alpha};
+    switch (cone->type)
     {
-        size_t position;
-        double value;
-        if (!source->cones.is_fixed[variable])
+        case SPRUCE_SOC:
+            spec.type = CONE_STANDARD_SOC;
+            break;
+        case SPRUCE_RSOC:
+            spec.type = CONE_ROTATED_SOC;
+            break;
+        case SPRUCE_EXP:
+            spec.type = CONE_EXPONENTIAL;
+            break;
+        case SPRUCE_POW:
+            spec.type = CONE_POWER;
+            break;
+        default:
+            spec.type = CONE_PSD;
+            spec.v_dim = cone->order;
+            break;
+    }
+    return spec;
+}
+
+/* PDHCG keeps the members of a cone together, in its own order; the other columns stay in sequence. */
+static void place_columns(const SpruceProblem *reduced, cone_spec_t *cones, int *position)
+{
+    int n = reduced->n, next = 0;
+    int *owner = (int *)safe_malloc((size_t)n * sizeof(int));
+    int *slots = (int *)safe_malloc((size_t)n * sizeof(int));
+    for (int j = 0; j < n; ++j)
+        owner[j] = -1;
+    for (int c = 0; c < reduced->n_cones; ++c)
+    {
+        cones[c] = pdhcg_cone(&reduced->cones[c]);
+        for (int i = 0; i < reduced->cones[c].dim; ++i)
+            owner[reduced->cones[c].index[i]] = c;
+    }
+    for (int j = 0; j < n; ++j)
+    {
+        if (owner[j] < 0)
+        {
+            position[j] = next++;
             continue;
-        position = original_nnz + row - original_rows;
-        value = source->primal_start ? source->primal_start[variable] : 0.0;
-        adapter->owned_A_column_indices[position] = (int)variable;
-        adapter->owned_A_values[position] = 1.0;
-        adapter->owned_A_row_pointers[row + 1] = (int)(position + 1);
-        adapter->owned_constraint_lower[row] = value;
-        adapter->owned_constraint_upper[row] = value;
-        ++row;
-    }
-
-    adapter->problem.A.rows = original_rows + fixed_count;
-    adapter->problem.A.cols = (size_t)source->num_variables;
-    adapter->problem.A.nnz = original_nnz + fixed_count;
-    adapter->problem.A.row_pointers = adapter->owned_A_row_pointers;
-    adapter->problem.A.column_indices = adapter->owned_A_column_indices;
-    adapter->problem.A.values = adapter->owned_A_values;
-    adapter->problem.constraint_lower = adapter->owned_constraint_lower;
-    adapter->problem.constraint_upper = adapter->owned_constraint_upper;
-    *prefos_rows = (int)(original_rows + fixed_count);
-    return 1;
-}
-
-static size_t psd_column_major_slot(size_t order, size_t row, size_t column)
-{
-    return column * (2 * order - column + 1) / 2 + row - column;
-}
-
-static int initialize_domains(const qp_problem_t *source, PreFOSInputAdapter *adapter)
-{
-    size_t n = (size_t)source->num_variables;
-    size_t cone_count = source->cones.num_cones > 0 ? (size_t)source->cones.num_cones : 0;
-    unsigned char *owner = (unsigned char *)calloc(n, sizeof(unsigned char));
-    size_t cone;
-    size_t cone_variables = 0;
-    size_t box_write = 0;
-    size_t variable;
-
-    if (n > 0 && !owner)
-        return 0;
-    if (cone_count > 0 && (!source->cones.start_idx || !source->cones.v_dim || !source->cones.type))
-    {
-        free(owner);
-        return 0;
-    }
-    adapter->problem.n_cones = cone_count;
-    adapter->problem.cones = (PreFOSConeBlock *)calloc(cone_count, sizeof(PreFOSConeBlock));
-    if (cone_count > 0 && !adapter->problem.cones)
-    {
-        free(owner);
-        return 0;
-    }
-
-    for (cone = 0; cone < cone_count; ++cone)
-    {
-        PreFOSConeBlock *target = &adapter->problem.cones[cone];
-        int start = source->cones.start_idx[cone];
-        int vector_dimension = source->cones.v_dim[cone];
-        int block_length = cone_block_length(&source->cones, (int)cone);
-        size_t dimension;
-        size_t index;
-
-        if (block_length <= 0)
-        {
-            free(owner);
-            return 0;
         }
-        dimension = (size_t)block_length;
-        if (start < 0 || (size_t)start > n || dimension > n - (size_t)start)
-        {
-            free(owner);
-            return 0;
-        }
-
-        target->dimension = dimension;
-        target->matrix_order = 0;
-        target->indices = (int *)allocate_array(dimension, sizeof(int));
-        if (!target->indices)
-        {
-            free(owner);
-            return 0;
-        }
-        switch (source->cones.type[cone])
-        {
-            case CONE_STANDARD_SOC:
-                target->type = PREFOS_CONE_SECOND_ORDER;
-                target->indices[0] = start + vector_dimension + 1;
-                for (index = 1; index < dimension; ++index)
-                    target->indices[index] = start + (int)index - 1;
-                break;
-            case CONE_ROTATED_SOC:
-                target->type = PREFOS_CONE_ROTATED_SECOND_ORDER;
-                target->indices[0] = start + vector_dimension;
-                target->indices[1] = start + vector_dimension + 1;
-                for (index = 2; index < dimension; ++index)
-                    target->indices[index] = start + (int)index - 2;
-                break;
-            case CONE_EXPONENTIAL:
-                target->type = PREFOS_CONE_EXPONENTIAL;
-                target->indices[0] = start;
-                target->indices[1] = start + 1;
-                target->indices[2] = start + 2;
-                break;
-            case CONE_POWER:
-                target->type = PREFOS_CONE_POWER;
-                target->power_alpha = source->cones.power_alpha ? source->cones.power_alpha[cone] : 0.0;
-                target->indices[0] = start;
-                target->indices[1] = start + 1;
-                target->indices[2] = start + 2;
-                break;
-            case CONE_PSD:
-            {
-                size_t row;
-                size_t column;
-                size_t position = 0;
-                size_t order = (size_t)vector_dimension;
-                target->type = PREFOS_CONE_POSITIVE_SEMIDEFINITE;
-                target->matrix_order = order;
-                for (row = 0; row < order; ++row)
-                    for (column = 0; column <= row; ++column)
-                        target->indices[position++] = start + (int)psd_column_major_slot(order, row, column);
-                break;
-            }
-            default:
-                free(owner);
-                return 0;
-        }
-        for (index = 0; index < dimension; ++index)
-        {
-            int column = target->indices[index];
-            double lower = normalize_lower_bound(source->variable_lower_bound[column]);
-            double upper = normalize_upper_bound(source->variable_upper_bound[column]);
-            if (owner[column] || isfinite(lower) || isfinite(upper))
-            {
-                free(owner);
-                return 0;
-            }
-            owner[column] = 1;
-            ++cone_variables;
-        }
-    }
-
-    adapter->problem.n_box = n - cone_variables;
-    adapter->problem.box_indices = (int *)allocate_array(adapter->problem.n_box, sizeof(int));
-    adapter->problem.box_lower = (double *)allocate_array(adapter->problem.n_box, sizeof(double));
-    adapter->problem.box_upper = (double *)allocate_array(adapter->problem.n_box, sizeof(double));
-    if (adapter->problem.n_box > 0 &&
-        (!adapter->problem.box_indices || !adapter->problem.box_lower || !adapter->problem.box_upper))
-    {
-        free(owner);
-        return 0;
-    }
-    for (variable = 0; variable < n; ++variable)
-    {
-        if (owner[variable])
+        cone_spec_t *cone = &cones[owner[j]];
+        if (cone->start_idx >= 0)
             continue;
-        adapter->problem.box_indices[box_write] = (int)variable;
-        adapter->problem.box_lower[box_write] = normalize_lower_bound(source->variable_lower_bound[variable]);
-        adapter->problem.box_upper[box_write] = normalize_upper_bound(source->variable_upper_bound[variable]);
-        ++box_write;
+        cone->start_idx = next;
+        cone_slots(cone->type, cone->v_dim, slots);
+        for (int i = 0; i < reduced->cones[owner[j]].dim; ++i)
+            position[reduced->cones[owner[j]].index[i]] = next + slots[i];
+        next += reduced->cones[owner[j]].dim;
     }
     free(owner);
-    return box_write == adapter->problem.n_box;
+    free(slots);
 }
 
-static int initialize_prefos_input(const qp_problem_t *source, PreFOSInputAdapter *adapter, int *prefos_rows)
+static void place_affine_rows(const SpruceProblem *reduced, cone_spec_t *cones, int *position)
 {
-    int d_status;
-    memset(adapter, 0, sizeof(*adapter));
-    if (!source || source->num_variables < 0 || source->num_constraints < 0 || source->num_rank_lowrank_obj < 0 ||
-        source->cones.num_cones < 0 || source->constraint_matrix_num_nonzeros < 0 ||
-        source->objective_sparse_matrix_num_nonzeros < 0 || source->objective_lowrank_matrix_num_nonzeros < 0 ||
-        source->objective_lowrank_middle_matrix_num_nonzeros < 0 ||
-        (source->num_variables > 0 &&
-         (!source->objective_vector || !source->variable_lower_bound || !source->variable_upper_bound)) ||
-        (source->num_constraints > 0 &&
-         (!source->constraint_matrix || !source->constraint_lower_bound || !source->constraint_upper_bound ||
-          !source->affine_cone_offset)))
-        return 0;
-
-    adapter->problem.n = (size_t)source->num_variables;
-    adapter->problem.c = source->objective_vector;
-    adapter->problem.objective_offset = source->objective_constant;
-    adapter->problem.R = csr_view(
-        source->objective_lowrank_matrix,
-        source->num_rank_lowrank_obj > 0 ? (size_t)source->num_rank_lowrank_obj : 0,
-        (size_t)source->num_variables,
-        source->objective_lowrank_matrix_num_nonzeros > 0 ? (size_t)source->objective_lowrank_matrix_num_nonzeros : 0);
-
-    if (!initialize_full_q(source, adapter) || !initialize_domains(source, adapter) ||
-        !append_fixed_cone_rows(source, adapter, prefos_rows))
-        return 0;
-    d_status = initialize_diagonal_d(source, adapter);
-    if (d_status <= 0)
-        return d_status;
-    return 1;
+    for (int c = 0, start = 0; c < reduced->n_affine; ++c)
+    {
+        cones[c] = pdhcg_cone(&reduced->affine[c]);
+        cones[c].start_idx = start;
+        cone_slots(cones[c].type, cones[c].v_dim, position + start);
+        for (int i = 0; i < reduced->affine[c].dim; ++i)
+            position[start + i] += start;
+        start += reduced->affine[c].dim;
+    }
 }
 
-static CsrComponent *wrap_csr(const PreFOSCsrMatrix *matrix)
+static qp_problem_t *build_reduced(const SpruceProblem *reduced, int *position, int *affine_position)
 {
-    CsrComponent *wrapper = (CsrComponent *)calloc(1, sizeof(CsrComponent));
-    if (!wrapper)
+    int n = reduced->n, rank = reduced->R.rows, num_affine = reduced->G.rows;
+    if (reduced->A.nnz + reduced->G.nnz > INT_MAX || reduced->Q.nnz > INT_MAX / 2 || reduced->R.nnz > INT_MAX)
         return NULL;
-    wrapper->row_ptr = matrix->row_pointers;
-    wrapper->col_ind = matrix->column_indices;
-    wrapper->val = matrix->values;
-    return wrapper;
-}
+    cone_spec_t *cones =
+        (cone_spec_t *)safe_calloc((size_t)reduced->n_cones + reduced->n_affine + 1, sizeof(cone_spec_t));
+    cone_spec_t *affine_cones = cones + reduced->n_cones;
+    place_columns(reduced, cones, position);
+    place_affine_rows(reduced, affine_cones, affine_position);
 
-static int convert_cone_to_pdhcg(const PreFOSConeBlock *source, cone_blocks_t *target, size_t cone)
-{
-    size_t dimension = source->dimension;
-    size_t i;
-    int start;
-    if (!source->indices || dimension == 0)
-        return 0;
-
-    switch (source->type)
+    double *objective = (double *)safe_malloc(3 * (size_t)n * sizeof(double));
+    double *lower = objective + n, *upper = lower + n;
+    for (int j = 0; j < n; ++j)
     {
-        case PREFOS_CONE_SECOND_ORDER:
-            if (dimension < 2)
-                return 0;
-            start = source->indices[1];
-            for (i = 1; i < dimension; ++i)
-                if (source->indices[i] != start + (int)i - 1)
-                    return 0;
-            if (source->indices[0] != start + (int)dimension - 1)
-                return 0;
-            target->type[cone] = CONE_STANDARD_SOC;
-            target->v_dim[cone] = (int)dimension - 2;
-            break;
-        case PREFOS_CONE_ROTATED_SECOND_ORDER:
-            if (dimension < 3)
-                return 0;
-            start = source->indices[2];
-            for (i = 2; i < dimension; ++i)
-                if (source->indices[i] != start + (int)i - 2)
-                    return 0;
-            if (source->indices[0] != start + (int)dimension - 2 || source->indices[1] != start + (int)dimension - 1)
-                return 0;
-            target->type[cone] = CONE_ROTATED_SOC;
-            target->v_dim[cone] = (int)dimension - 2;
-            break;
-        case PREFOS_CONE_EXPONENTIAL:
-        case PREFOS_CONE_POWER:
-            if (dimension != 3 || source->indices[1] != source->indices[0] + 1 ||
-                source->indices[2] != source->indices[0] + 2)
-                return 0;
-            start = source->indices[0];
-            target->type[cone] = source->type == PREFOS_CONE_EXPONENTIAL ? CONE_EXPONENTIAL : CONE_POWER;
-            target->v_dim[cone] = 1;
-            if (source->type == PREFOS_CONE_POWER)
-                target->power_alpha[cone] = source->power_alpha;
-            break;
-        case PREFOS_CONE_POSITIVE_SEMIDEFINITE:
-        {
-            size_t row;
-            size_t column;
-            size_t position = 0;
-            size_t order = source->matrix_order;
-            if (order == 0 || order > (size_t)INT_MAX || order * (order + 1) / 2 != dimension)
-                return 0;
-            start = source->indices[0];
-            if (start < 0)
-                return 0;
-            for (row = 0; row < order; ++row)
-            {
-                for (column = 0; column <= row; ++column)
-                {
-                    size_t slot = psd_column_major_slot(order, row, column);
-                    if ((long long)source->indices[position++] != (long long)start + (long long)slot)
-                        return 0;
-                }
-            }
-            target->type[cone] = CONE_PSD;
-            target->v_dim[cone] = (int)order;
-            break;
-        }
-        default:
-            return 0;
+        objective[position[j]] = reduced->c[j];
+        lower[position[j]] = reduced->col_lower[j];
+        upper[position[j]] = reduced->col_upper[j];
     }
-    target->start_idx[cone] = start;
-    return 1;
-}
-
-static qp_problem_t *convert_prefos_to_pdhcg(const PreFOSPresolvedProblem *source)
-{
-    qp_problem_t *target;
-    size_t variable;
-    size_t box;
-    size_t cone;
-    size_t rank;
-
-    if (!source || source->n > (size_t)INT_MAX || source->A.rows > (size_t)INT_MAX || source->A.nnz > (size_t)INT_MAX ||
-        source->Q.nnz > (size_t)INT_MAX || source->R.rows > (size_t)INT_MAX || source->R.nnz > (size_t)INT_MAX ||
-        source->n_cones > (size_t)INT_MAX || source->n_affine_cones > 0 || source->affine_cone_matrix.rows > 0 ||
-        source->q_storage != PREFOS_Q_FULL)
-        return NULL;
-
-    target = (qp_problem_t *)calloc(1, sizeof(qp_problem_t));
-    if (!target)
-        return NULL;
-    target->num_variables = (int)source->n;
-    target->num_constraints = (int)source->A.rows;
-    target->affine_cone_offset =
-        target->num_constraints > 0 ? (double *)calloc((size_t)target->num_constraints, sizeof(double)) : NULL;
-    if (target->num_constraints > 0 && !target->affine_cone_offset)
-    {
-        free(target);
-        return NULL;
-    }
-    target->constraint_matrix_num_nonzeros = (int)source->A.nnz;
-    target->objective_sparse_matrix_num_nonzeros = (int)source->Q.nnz;
-    target->objective_lowrank_matrix_num_nonzeros = (int)source->R.nnz;
-    target->num_rank_lowrank_obj = (int)source->R.rows;
-    target->objective_constant = source->objective_offset;
-    target->objective_vector = source->c;
-    target->constraint_lower_bound = source->constraint_lower;
-    target->constraint_upper_bound = source->constraint_upper;
-    target->constraint_matrix = wrap_csr(&source->A);
-    target->objective_sparse_matrix = wrap_csr(&source->Q);
-    target->objective_lowrank_matrix = wrap_csr(&source->R);
-    if (!target->constraint_matrix || !target->objective_sparse_matrix || !target->objective_lowrank_matrix)
-        goto failure;
-
-    target->variable_lower_bound = (double *)allocate_array(source->n, sizeof(double));
-    target->variable_upper_bound = (double *)allocate_array(source->n, sizeof(double));
-    if (source->n > 0 && (!target->variable_lower_bound || !target->variable_upper_bound))
-        goto failure;
-    for (variable = 0; variable < source->n; ++variable)
-    {
-        target->variable_lower_bound[variable] = -INFINITY;
-        target->variable_upper_bound[variable] = INFINITY;
-    }
-    for (box = 0; box < source->n_box; ++box)
-    {
-        int index = source->box_indices[box];
-        if (index < 0 || (size_t)index >= source->n)
-            goto failure;
-        target->variable_lower_bound[index] = source->box_lower[box];
-        target->variable_upper_bound[index] = source->box_upper[box];
-    }
-
-    target->cones.num_cones = (int)source->n_cones;
-    target->cones.start_idx = (int *)allocate_array(source->n_cones, sizeof(int));
-    target->cones.v_dim = (int *)allocate_array(source->n_cones, sizeof(int));
-    target->cones.type = (cone_type_t *)allocate_array(source->n_cones, sizeof(cone_type_t));
-    target->cones.power_alpha = (double *)calloc(source->n_cones, sizeof(double));
-    if (source->n_cones > 0 &&
-        (!target->cones.start_idx || !target->cones.v_dim || !target->cones.type || !target->cones.power_alpha))
-        goto failure;
-    for (cone = 0; cone < source->n_cones; ++cone)
-        if (!convert_cone_to_pdhcg(&source->cones[cone], &target->cones, cone))
-            goto failure;
-
-    rank = source->R.rows;
-    if (rank > 0)
-    {
-        CsrComponent *middle = (CsrComponent *)calloc(1, sizeof(CsrComponent));
-        if (!middle)
-            goto failure;
-        target->objective_lowrank_middle_matrix = middle;
-        target->objective_lowrank_middle_matrix_num_nonzeros = (int)rank;
-        middle->row_ptr = (int *)allocate_array(rank + 1, sizeof(int));
-        middle->col_ind = (int *)allocate_array(rank, sizeof(int));
-        middle->val = (double *)allocate_array(rank, sizeof(double));
-        if (!middle->row_ptr || !middle->col_ind || !middle->val)
-            goto failure;
-        for (variable = 0; variable < rank; ++variable)
-        {
-            middle->row_ptr[variable] = (int)variable;
-            middle->col_ind[variable] = (int)variable;
-            middle->val[variable] = source->D[variable];
-        }
-        middle->row_ptr[rank] = (int)rank;
-    }
-
-    target->num_original_variables = target->num_variables;
-    return target;
-
-failure:
-    if (target)
-    {
-        free(target->constraint_matrix);
-        free(target->objective_sparse_matrix);
-        free(target->objective_lowrank_matrix);
-        if (target->objective_lowrank_middle_matrix)
-        {
-            free(target->objective_lowrank_middle_matrix->row_ptr);
-            free(target->objective_lowrank_middle_matrix->col_ind);
-            free(target->objective_lowrank_middle_matrix->val);
-            free(target->objective_lowrank_middle_matrix);
-        }
-        free(target->variable_lower_bound);
-        free(target->variable_upper_bound);
-        free(target->affine_cone_offset);
-        cone_blocks_free(&target->cones);
-        free(target);
-    }
-    return NULL;
-}
-
-static void free_converted_problem(qp_problem_t *problem)
-{
-    if (!problem)
-        return;
-    free(problem->constraint_matrix);
-    free(problem->objective_sparse_matrix);
-    free(problem->objective_lowrank_matrix);
-    if (problem->objective_lowrank_middle_matrix)
-    {
-        free(problem->objective_lowrank_middle_matrix->row_ptr);
-        free(problem->objective_lowrank_middle_matrix->col_ind);
-        free(problem->objective_lowrank_middle_matrix->val);
-        free(problem->objective_lowrank_middle_matrix);
-    }
-    free(problem->variable_lower_bound);
-    free(problem->variable_upper_bound);
-    free(problem->affine_cone_offset);
-    cone_blocks_free(&problem->cones);
-    free(problem);
-}
-
-static pdhcg_presolve_status_t map_prefos_status(PreFOSStatus status)
-{
-    switch (status)
-    {
-        case PREFOS_STATUS_OK:
-            return PDHCG_PRESOLVE_STATUS_UNCHANGED;
-        case PREFOS_STATUS_REDUCED:
-            return PDHCG_PRESOLVE_STATUS_REDUCED;
-        case PREFOS_STATUS_PRIMAL_INFEASIBLE:
-            return PDHCG_PRESOLVE_STATUS_PRIMAL_INFEASIBLE;
-        default:
-            return PDHCG_PRESOLVE_STATUS_ERROR;
-    }
+    double *offset = (double *)safe_malloc(((size_t)num_affine + 1) * sizeof(double));
+    for (int i = 0; i < num_affine; ++i)
+        offset[affine_position[i]] = reduced->h[i];
+    int *diagonal = (int *)safe_malloc(((size_t)rank + 1) * sizeof(int));
+    for (int i = 0; i <= rank; ++i)
+        diagonal[i] = i;
+    matrix_desc_t A = moved_matrix(&reduced->A, NULL, position, false);
+    matrix_desc_t Q = moved_matrix(&reduced->Q, position, position, true);
+    matrix_desc_t R = moved_matrix(&reduced->R, NULL, position, false);
+    matrix_desc_t F = moved_matrix(&reduced->G, affine_position, position, false);
+    matrix_desc_t M = {.m = rank, .n = rank, .fmt = matrix_csr};
+    M.data.csr.nnz = rank;
+    M.data.csr.row_ptr = diagonal;
+    M.data.csr.col_ind = diagonal;
+    M.data.csr.vals = reduced->D;
+    A.n = n;
+    qp_problem_t *problem = create_qp_problem(objective,
+                                              reduced->Q.rows > 0 ? &Q : NULL,
+                                              rank > 0 ? &R : NULL,
+                                              rank > 0 ? &M : NULL,
+                                              &A,
+                                              reduced->row_lower,
+                                              reduced->row_upper,
+                                              lower,
+                                              upper,
+                                              &reduced->c0,
+                                              reduced->n_cones,
+                                              reduced->n_cones > 0 ? cones : NULL,
+                                              num_affine > 0 ? &F : NULL,
+                                              num_affine > 0 ? offset : NULL,
+                                              reduced->n_affine,
+                                              num_affine > 0 ? affine_cones : NULL);
+    free_moved_matrix(&A);
+    free_moved_matrix(&Q);
+    free_moved_matrix(&R);
+    free_moved_matrix(&F);
+    free(offset);
+    free(diagonal);
+    free(objective);
+    free(cones);
+    return problem;
 }
 
 const char *pdhcg_get_presolve_status_str(int status)
 {
-    switch ((pdhcg_presolve_status_t)status)
-    {
-        case PDHCG_PRESOLVE_STATUS_UNCHANGED:
-            return "UNCHANGED";
-        case PDHCG_PRESOLVE_STATUS_REDUCED:
-            return "REDUCED";
-        case PDHCG_PRESOLVE_STATUS_PRIMAL_INFEASIBLE:
-            return "PRIMAL_INFEASIBLE";
-        case PDHCG_PRESOLVE_STATUS_ERROR:
-            return "ERROR";
-        case PDHCG_PRESOLVE_STATUS_NOT_AVAILABLE:
-            return "NOT_AVAILABLE";
-        default:
-            return "UNKNOWN_STATUS";
-    }
+    static const char *const names[] = {[PDHCG_PRESOLVE_STATUS_UNCHANGED] = "UNCHANGED",
+                                        [PDHCG_PRESOLVE_STATUS_REDUCED] = "REDUCED",
+                                        [PDHCG_PRESOLVE_STATUS_PRIMAL_INFEASIBLE] = "PRIMAL_INFEASIBLE",
+                                        [PDHCG_PRESOLVE_STATUS_DUAL_INFEASIBLE] = "DUAL_INFEASIBLE",
+                                        [PDHCG_PRESOLVE_STATUS_NOT_AVAILABLE] = "NOT_AVAILABLE"};
+    return status >= 0 && status <= PDHCG_PRESOLVE_STATUS_NOT_AVAILABLE ? names[status] : "UNKNOWN_STATUS";
 }
 
-pdhcg_presolve_info_t *pdhcg_presolve(const qp_problem_t *original_problem, const pdhg_parameters_t *parameters)
+pdhcg_presolve_info_t *pdhcg_presolve(const qp_problem_t *original_problem, const pdhg_parameters_t *params)
 {
-    PreFOSInputAdapter adapter;
-    PreFOSSettings settings = prefos_default_settings();
-    PreFOSPresolver *presolver = NULL;
-    const PreFOSPresolvedProblem *reduced;
-    pdhcg_presolve_info_t *info;
-    PreFOSStatus status;
-    clock_t start;
-    int adapter_status;
-    int prefos_rows = 0;
-
     if (!original_problem)
         return NULL;
-    start = clock();
-    adapter_status = initialize_prefos_input(original_problem, &adapter, &prefos_rows);
-    if (adapter_status <= 0)
+    double start = monotonic_time_seconds();
+    int verbose = params ? params->verbose : 1;
+    spruce_input_t input;
+    if (!build_input(original_problem, &input))
     {
-        if (!parameters || parameters->verbose > 0)
-        {
-            if (adapter_status < 0)
-                fprintf(stderr, "PreFOS presolve skipped: R^T D R currently requires diagonal D.\n");
-            else
-                fprintf(stderr, "PreFOS presolve skipped: the PDHCG model could not be adapted safely.\n");
-        }
-        free_input_adapter(&adapter);
+        free_input(&input);
+        if (verbose > 0)
+            fprintf(stderr, "Presolve skipped: Spruce takes a diagonal middle matrix only.\n");
         return NULL;
     }
 
-    /* PDHCG reports standard row/domain multipliers. Keep transformations whose
-       postsolve maps back to standard original-cone normals. */
-    settings.rsoc_face_reduction = 0;
-    settings.psd_face_reduction = 0;
-    settings.exponential_face_reduction = 0;
-    settings.power_face_reduction = 0;
-    settings.affine_cone_coordinate_aggregation = 0;
-    settings.propagated_bound_policy = PREFOS_PROPAGATED_BOUND_POLICY_FIRST_ORDER;
-#ifdef PDHCG_PREFOS_CUDA_ENABLED
-    settings.linear_propagation_gpu = 1;
-#endif
-
-    info = (pdhcg_presolve_info_t *)calloc(1, sizeof(pdhcg_presolve_info_t));
-    if (!info)
-    {
-        free_input_adapter(&adapter);
-        return NULL;
-    }
-    info->prefos_original_rows = prefos_rows;
+    pdhcg_presolve_info_t *info = (pdhcg_presolve_info_t *)safe_calloc(1, sizeof(pdhcg_presolve_info_t));
+    info->num_presolver_rows = input.problem.A.rows;
     info->postsolve_tolerance = 1e-8;
-    if (parameters && parameters->termination_criteria.eps_feasible_relative > 0.0)
-        info->postsolve_tolerance = fmax(1e-10, parameters->termination_criteria.eps_feasible_relative);
+    if (params && params->termination_criteria.eps_feasible_relative > 0.0)
+        info->postsolve_tolerance = fmax(1e-10, params->termination_criteria.eps_feasible_relative);
 
-    status = prefos_create_presolver(&adapter.problem, &settings, &presolver);
-    free_input_adapter(&adapter);
-    if (status == PREFOS_STATUS_OK && presolver)
-        status = prefos_run_presolve(presolver);
-    else if (status == PREFOS_STATUS_OK)
-        status = PREFOS_STATUS_OUT_OF_MEMORY;
-    info->presolve_time = (double)(clock() - start) / CLOCKS_PER_SEC;
-    info->presolve_status = map_prefos_status(status);
+    SpruceOptions *options = create_options(&input.problem, params);
+    SprucePresolver *presolver = NULL;
+    SpruceStatus status = options ? spruce_create(&input.problem, options, &presolver) : SPRUCE_NO_MEMORY;
+    spruce_options_free(options);
+    free_input(&input);
+    if (status == SPRUCE_OK)
+        status = spruce_presolve(presolver);
     info->presolver = presolver;
 
-    if (status == PREFOS_STATUS_PRIMAL_INFEASIBLE)
+    double records = 0.0;
+    if (status == SPRUCE_INFEASIBLE || status == SPRUCE_UNBOUNDED_OR_INFEASIBLE)
     {
-        info->problem_solved_during_presolve = true;
-        return info;
-    }
-    if (status != PREFOS_STATUS_OK && status != PREFOS_STATUS_REDUCED)
-    {
-        if (!parameters || parameters->verbose > 0)
-            fprintf(stderr, "PreFOS presolve failed: %s. Continuing without presolve.\n", prefos_status_string(status));
-        pdhcg_presolve_info_free(info);
-        return NULL;
-    }
-
-    reduced = prefos_get_reduced_problem(presolver);
-    if (!reduced)
-    {
-        pdhcg_presolve_info_free(info);
-        return NULL;
-    }
-    if (status == PREFOS_STATUS_REDUCED && reduced->n == 0)
-    {
+        info->presolve_status = status == SPRUCE_INFEASIBLE ? PDHCG_PRESOLVE_STATUS_PRIMAL_INFEASIBLE
+                                                            : PDHCG_PRESOLVE_STATUS_DUAL_INFEASIBLE;
         info->problem_solved_during_presolve = true;
     }
-    else if (status == PREFOS_STATUS_REDUCED)
+    else if (status == SPRUCE_OK && spruce_stat(presolver, "records", &records) == SPRUCE_OK && records > 0.0)
     {
-        info->reduced_problem = convert_prefos_to_pdhcg(reduced);
-        if (!info->reduced_problem)
+        const SpruceProblem *reduced = spruce_reduced(presolver);
+        info->presolve_status = PDHCG_PRESOLVE_STATUS_REDUCED;
+        info->num_reduced_variables = reduced->n;
+        info->num_reduced_constraints = reduced->A.rows + reduced->G.rows;
+        info->num_reduced_affine_rows = reduced->G.rows;
+        info->num_reduced_nonzeros = (int)(reduced->A.nnz + reduced->G.nnz);
+        info->objective_constant = reduced->c0;
+        info->problem_solved_during_presolve = reduced->n == 0;
+        if (reduced->n > 0)
         {
-            if (!parameters || parameters->verbose > 0)
-                fprintf(stderr,
-                        "PreFOS reduced model is not representable by the PDHCG direct-cone interface; "
-                        "continuing without presolve.\n");
-            pdhcg_presolve_info_free(info);
-            return NULL;
+            info->position = (int *)safe_malloc((size_t)reduced->n * sizeof(int));
+            info->affine_position = (int *)safe_malloc(((size_t)reduced->G.rows + 1) * sizeof(int));
+            info->reduced_problem = build_reduced(reduced, info->position, info->affine_position);
+            if (!info->reduced_problem)
+                status = SPRUCE_INVALID;
         }
+        spruce_release_reduced(presolver);
+    }
+    if (status != SPRUCE_OK && !info->problem_solved_during_presolve)
+    {
+        if (verbose > 0)
+            fprintf(stderr, "Presolve failed: %s. Continuing without it.\n", spruce_status_string(status));
+        pdhcg_presolve_info_free(info);
+        return NULL;
     }
 
-    if (parameters && parameters->verbose > 1)
+    info->presolve_time = monotonic_time_seconds() - start;
+    if (verbose > 1)
     {
-        const PreFOSStats *stats = prefos_get_stats(presolver);
-        printf("\nRunning presolver (PreFOS %s)...\n", PREFOS_VERSION);
+        printf("\nRunning presolver (%s)...\n", pdhcg_presolve_version());
         printf("  %-15s : %s\n", "status", pdhcg_get_presolve_status_str(info->presolve_status));
         printf("  %-15s : %.3g sec\n", "presolve time", info->presolve_time);
-        if (stats && settings.linear_propagation_gpu)
-        {
-            printf("  %-15s : %zu rounds, %zu fallbacks\n",
-                   "GPU propagation",
-                   stats->linear_gpu_rounds,
-                   stats->linear_gpu_fallbacks);
-            printf("  %-15s : %.3g setup, %.3g transfer, %.3g kernel sec\n",
-                   "GPU time",
-                   stats->linear_gpu_setup_milliseconds * 1e-3,
-                   stats->linear_gpu_transfer_milliseconds * 1e-3,
-                   stats->linear_gpu_kernel_milliseconds * 1e-3);
-        }
-        printf("  %-15s : %zu rows, %zu columns, %zu nonzeros\n",
-               "reduced problem",
-               reduced->A.rows,
-               reduced->n,
-               reduced->A.nnz);
+        if (info->presolve_status == PDHCG_PRESOLVE_STATUS_REDUCED)
+            printf("  %-15s : %d rows, %d columns, %d nonzeros\n",
+                   "reduced problem",
+                   info->num_reduced_constraints,
+                   info->num_reduced_variables,
+                   info->num_reduced_nonzeros);
     }
     return info;
 }
 
-static void initialize_result_dimensions(pdhcg_result_t *result,
-                                         const pdhcg_presolve_info_t *info,
-                                         const qp_problem_t *original_problem)
+static void
+set_presolve_fields(pdhcg_result_t *result, const pdhcg_presolve_info_t *info, const qp_problem_t *original_problem)
 {
-    const PreFOSPresolvedProblem *reduced =
-        info->presolver ? prefos_get_reduced_problem((const PreFOSPresolver *)info->presolver) : NULL;
     result->num_variables = original_problem->num_variables;
     result->num_constraints = original_problem->num_constraints;
     result->num_nonzeros = original_problem->constraint_matrix_num_nonzeros;
-    if (reduced)
-    {
-        result->num_reduced_variables = (int)reduced->n;
-        result->num_reduced_constraints = (int)reduced->A.rows;
-        result->num_reduced_nonzeros = (int)reduced->A.nnz;
-    }
+    result->num_reduced_variables = info->num_reduced_variables;
+    result->num_reduced_constraints = info->num_reduced_constraints;
+    result->num_reduced_nonzeros = info->num_reduced_nonzeros;
     result->presolve_status = (int)info->presolve_status;
     result->presolve_time = info->presolve_time;
 }
@@ -915,164 +598,119 @@ static void initialize_result_dimensions(pdhcg_result_t *result,
 pdhcg_result_t *pdhcg_create_result_from_presolve(const pdhcg_presolve_info_t *info,
                                                   const qp_problem_t *original_problem)
 {
-    pdhcg_result_t *result;
     if (!info || !original_problem)
         return NULL;
-    result = (pdhcg_result_t *)calloc(1, sizeof(pdhcg_result_t));
-    if (!result)
-        return NULL;
-    initialize_result_dimensions(result, info, original_problem);
-
-    if (info->presolve_status == PDHCG_PRESOLVE_STATUS_PRIMAL_INFEASIBLE)
+    pdhcg_result_t *result = (pdhcg_result_t *)safe_calloc(1, sizeof(pdhcg_result_t));
+    set_presolve_fields(result, info, original_problem);
+    if (info->presolve_status == PDHCG_PRESOLVE_STATUS_REDUCED)
     {
-        result->termination_reason = TERMINATION_REASON_PRIMAL_INFEASIBLE;
-        result->absolute_primal_residual = INFINITY;
-        result->relative_primal_residual = INFINITY;
-        result->absolute_dual_residual = INFINITY;
-        result->relative_dual_residual = INFINITY;
-        result->primal_objective_value = INFINITY;
-        result->dual_objective_value = -INFINITY;
-        result->objective_gap = INFINITY;
-        result->relative_objective_gap = INFINITY;
+        result->primal_objective_value = result->dual_objective_value = info->objective_constant;
+        result->termination_reason = pdhcg_postsolve(info, result, original_problem) ? TERMINATION_REASON_OPTIMAL
+                                                                                     : TERMINATION_REASON_UNSPECIFIED;
         return result;
     }
-
-    result->termination_reason = TERMINATION_REASON_OPTIMAL;
-    if (!pdhcg_postsolve(info, result, original_problem))
-        result->termination_reason = TERMINATION_REASON_UNSPECIFIED;
+    result->primal_solution = (double *)safe_calloc((size_t)result->num_variables + 1, sizeof(double));
+    result->dual_solution = (double *)safe_calloc((size_t)result->num_constraints + 1, sizeof(double));
+    result->reduced_cost = (double *)safe_calloc((size_t)result->num_variables + 1, sizeof(double));
+    bool infeasible = info->presolve_status == PDHCG_PRESOLVE_STATUS_PRIMAL_INFEASIBLE;
+    result->termination_reason = infeasible ? TERMINATION_REASON_PRIMAL_INFEASIBLE : TERMINATION_REASON_DUAL_INFEASIBLE;
+    result->absolute_primal_residual = result->relative_primal_residual = INFINITY;
+    result->absolute_dual_residual = result->relative_dual_residual = INFINITY;
+    result->primal_objective_value = infeasible ? INFINITY : -INFINITY;
+    result->dual_objective_value = -INFINITY;
+    result->objective_gap = result->relative_objective_gap = INFINITY;
     return result;
 }
 
+/* Spruce's normals have the opposite sign: grad f + A'y + z = 0. */
 pdhcg_postsolve_status_t pdhcg_postsolve_detailed(const pdhcg_presolve_info_t *info,
                                                   pdhcg_result_t *result,
                                                   const qp_problem_t *original_problem)
 {
-    const PreFOSPresolver *presolver;
-    const PreFOSPresolvedProblem *reduced;
-    double *reduced_y = NULL;
-    double *reduced_z = NULL;
-    double *original_x = NULL;
-    double *prefos_y = NULL;
-    double *prefos_z = NULL;
-    double *original_y = NULL;
-    double *original_z = NULL;
-    PreFOSStatus status;
-    size_t i;
-    int dual_recovered = 1;
-
     if (!info || !info->presolver || !result || !original_problem)
         return PDHCG_POSTSOLVE_FAILED;
-    presolver = (const PreFOSPresolver *)info->presolver;
-    reduced = prefos_get_reduced_problem(presolver);
-    if (!reduced)
-        return PDHCG_POSTSOLVE_FAILED;
-    if ((reduced->n > 0 && (!result->primal_solution || !result->reduced_cost)) ||
-        (reduced->A.rows > 0 && !result->dual_solution))
+    int n = info->num_reduced_variables, m = info->num_reduced_constraints;
+    if ((n > 0 && (!result->primal_solution || !result->reduced_cost)) || (m > 0 && !result->dual_solution))
         return PDHCG_POSTSOLVE_FAILED;
 
-    reduced_y = (double *)allocate_array(reduced->A.rows, sizeof(double));
-    reduced_z = (double *)allocate_array(reduced->n, sizeof(double));
-    original_x = (double *)calloc((size_t)original_problem->num_variables, sizeof(double));
-    prefos_y = (double *)calloc((size_t)info->prefos_original_rows, sizeof(double));
-    prefos_z = (double *)calloc((size_t)original_problem->num_variables, sizeof(double));
-    if ((reduced->A.rows > 0 && !reduced_y) || (reduced->n > 0 && !reduced_z) ||
-        (original_problem->num_variables > 0 && (!original_x || !prefos_z)) ||
-        (info->prefos_original_rows > 0 && !prefos_y))
-        goto failure;
-
-    for (i = 0; i < reduced->A.rows; ++i)
-        reduced_y[i] = -result->dual_solution[i];
-    for (i = 0; i < reduced->n; ++i)
-        reduced_z[i] = -result->reduced_cost[i];
-
-    status = prefos_postsolve_primal_dual(presolver,
-                                          result->primal_solution,
-                                          reduced_y,
-                                          reduced_z,
-                                          info->postsolve_tolerance,
-                                          original_x,
-                                          prefos_y,
-                                          prefos_z);
-    if (status == PREFOS_STATUS_DUAL_RECOVERY_UNAVAILABLE)
-        status = prefos_postsolve_extended_dual(presolver,
-                                                result->primal_solution,
-                                                reduced_y,
-                                                reduced_z,
-                                                info->postsolve_tolerance,
-                                                original_x,
-                                                prefos_y,
-                                                prefos_z);
-    if (status != PREFOS_STATUS_OK)
+    size_t columns = (size_t)original_problem->num_variables, rows = (size_t)original_problem->num_constraints;
+    int linear = m - info->num_reduced_affine_rows, num_linear;
+    double *reduced = (double *)safe_calloc(2 * (size_t)n + m + 1, sizeof(double));
+    double *reduced_z = reduced + n, *reduced_y = reduced_z + n;
+    for (int j = 0; j < n; ++j)
     {
-        dual_recovered = 0;
-        if (original_problem->num_variables > 0)
-            memset(original_x, 0, (size_t)original_problem->num_variables * sizeof(double));
-        status = prefos_postsolve_primal(presolver, result->primal_solution, original_x);
-        if (status != PREFOS_STATUS_OK)
-            goto failure;
-        if (info->prefos_original_rows > 0)
-            memset(prefos_y, 0, (size_t)info->prefos_original_rows * sizeof(double));
-        if (original_problem->num_variables > 0)
-            memset(prefos_z, 0, (size_t)original_problem->num_variables * sizeof(double));
+        reduced[j] = result->primal_solution[info->position[j]];
+        reduced_z[j] = -result->reduced_cost[info->position[j]];
     }
+    for (int i = 0; i < m; ++i)
+        reduced_y[i] = -result->dual_solution[i < linear ? i : linear + info->affine_position[i - linear]];
 
-    original_y = (double *)allocate_array((size_t)original_problem->num_constraints, sizeof(double));
-    original_z = (double *)allocate_array((size_t)original_problem->num_variables, sizeof(double));
-    if ((original_problem->num_constraints > 0 && !original_y) || (original_problem->num_variables > 0 && !original_z))
-        goto failure;
-    for (i = 0; i < (size_t)original_problem->num_constraints; ++i)
-        original_y[i] = -prefos_y[i];
-    for (i = 0; i < (size_t)original_problem->num_variables; ++i)
-        original_z[i] = -prefos_z[i];
+    double *x = (double *)safe_calloc(columns + 1, sizeof(double));
+    double *z = (double *)safe_calloc(columns + 1, sizeof(double));
+    double *y = (double *)safe_calloc(rows + 1, sizeof(double));
+    double *spruce_y = (double *)safe_calloc((size_t)info->num_presolver_rows + rows + 1, sizeof(double));
+    double *affine_z = spruce_y + info->num_presolver_rows;
+    const SprucePresolver *presolver = (const SprucePresolver *)info->presolver;
+    SprucePointView point = {.x = reduced, .y = reduced_y, .z = reduced_z, .affine_z = reduced_y + linear};
+    SprucePoint recovered = {.x = x, .y = spruce_y, .z = z, .affine_z = affine_z};
+    SpruceRequest request = {.kind = SPRUCE_PRIMAL_DUAL, .tolerance = info->postsolve_tolerance};
+    pdhcg_postsolve_status_t outcome = PDHCG_POSTSOLVE_OK;
+    if (spruce_recover(presolver, &request, &point, &recovered) != SPRUCE_OK)
+    {
+        request.kind = SPRUCE_PRIMAL;
+        outcome = spruce_recover(presolver, &request, &point, &recovered) == SPRUCE_OK ? PDHCG_POSTSOLVE_PRIMAL_ONLY
+                                                                                       : PDHCG_POSTSOLVE_FAILED;
+    }
+    free(reduced);
+    if (outcome == PDHCG_POSTSOLVE_FAILED)
+    {
+        free(x);
+        free(y);
+        free(z);
+        free(spruce_y);
+        return outcome;
+    }
+    if (outcome == PDHCG_POSTSOLVE_PRIMAL_ONLY)
+        fprintf(stderr, "Warning: the presolver recovered a primal solution but no dual one.\n");
 
+    int *order = spruce_rows(original_problem, &num_linear);
+    for (int i = 0; i < original_problem->num_constraints; ++i)
+        y[order[i]] = -(i < num_linear ? spruce_y[i] : affine_z[i - num_linear]);
+    free(order);
+    free(spruce_y);
+    for (size_t j = 0; j < columns; ++j)
+    {
+        z[j] = -z[j];
+        if (original_problem->cones.is_fixed && original_problem->cones.is_fixed[j])
+            x[j] = original_problem->primal_start ? original_problem->primal_start[j] : 0.0;
+    }
     free(result->primal_solution);
     free(result->dual_solution);
     free(result->reduced_cost);
-    result->primal_solution = original_x;
-    result->dual_solution = original_y;
-    result->reduced_cost = original_z;
-    original_x = NULL;
-    original_y = NULL;
-    original_z = NULL;
-
-    initialize_result_dimensions(result, info, original_problem);
-    if (reduced->n == 0)
-    {
-        result->primal_objective_value = reduced->objective_offset;
-        result->dual_objective_value = reduced->objective_offset;
-    }
-    free(reduced_y);
-    free(reduced_z);
-    free(prefos_y);
-    free(prefos_z);
-    if (!dual_recovered)
-        fprintf(stderr, "Warning: PreFOS recovered the primal solution but not a valid original dual solution.\n");
-    return dual_recovered ? PDHCG_POSTSOLVE_OK : PDHCG_POSTSOLVE_PRIMAL_ONLY;
-
-failure:
-    free(reduced_y);
-    free(reduced_z);
-    free(original_x);
-    free(prefos_y);
-    free(prefos_z);
-    free(original_y);
-    free(original_z);
-    return PDHCG_POSTSOLVE_FAILED;
+    result->primal_solution = x;
+    result->dual_solution = y;
+    result->reduced_cost = z;
+    set_presolve_fields(result, info, original_problem);
+    return outcome;
 }
 
 void pdhcg_presolve_info_free(pdhcg_presolve_info_t *info)
 {
     if (!info)
         return;
-    free_converted_problem(info->reduced_problem);
-    if (info->presolver)
-        prefos_free_presolver((PreFOSPresolver *)info->presolver);
+    qp_problem_free(info->reduced_problem);
+    spruce_free((SprucePresolver *)info->presolver);
+    free(info->position);
+    free(info->affine_position);
     free(info);
 }
 
+#define VERSION_TEXT(major, minor, patch) "Spruce " #major "." #minor "." #patch
+#define EXPANDED_VERSION_TEXT(major, minor, patch) VERSION_TEXT(major, minor, patch)
+
 const char *pdhcg_presolve_version(void)
 {
-    return "PreFOS " PREFOS_VERSION;
+    return EXPANDED_VERSION_TEXT(SPRUCE_VERSION_MAJOR, SPRUCE_VERSION_MINOR, SPRUCE_VERSION_PATCH);
 }
 
 int pdhcg_presolve_available(void)
@@ -1082,19 +720,17 @@ int pdhcg_presolve_available(void)
 
 #else
 
-#include <stdio.h>
-
 const char *pdhcg_get_presolve_status_str(int status)
 {
     (void)status;
     return "NOT_AVAILABLE";
 }
 
-pdhcg_presolve_info_t *pdhcg_presolve(const qp_problem_t *original_problem, const pdhg_parameters_t *parameters)
+pdhcg_presolve_info_t *pdhcg_presolve(const qp_problem_t *original_problem, const pdhg_parameters_t *params)
 {
     (void)original_problem;
-    (void)parameters;
-    fprintf(stderr, "Warning: PreFOS not available; presolving disabled.\n");
+    (void)params;
+    fprintf(stderr, "Warning: PDHCG was built without Spruce; presolve is disabled.\n");
     return NULL;
 }
 
@@ -1123,7 +759,7 @@ void pdhcg_presolve_info_free(pdhcg_presolve_info_t *info)
 
 const char *pdhcg_presolve_version(void)
 {
-    return "PreFOS not available";
+    return "Spruce not available";
 }
 
 int pdhcg_presolve_available(void)

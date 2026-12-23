@@ -23,7 +23,7 @@ thread configuration are documented under [devices](../devices.md).
 |---|---|---|---|---|
 | `Threads` | `num_threads` | int | 0 | [CPU thread limit](../devices.md#cpu-threads) |
 | `LogLevel` | `verbose` | int | 1 | 0: silent; 1: summary; 2: iteration details |
-| `Presolve` | `presolve` | bool | False | Enable PreFOS when built with presolve support |
+| `Presolve` | `presolve` | bool | False | Presolve with [Spruce](https://github.com/HongpeiLi/spruce), in builds with `PDHCG_COMPILE_SPRUCE=ON` |
 
 `Verbosity`, `OutputFlag`, and `LogToConsole` are also aliases for `verbose`.
 

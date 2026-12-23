@@ -28,6 +28,7 @@ limitations under the License.
 static int failures, presolve_calls, postsolve_calls, release_calls;
 static int reduced_order, reduced_affine, with_qcqp, solved_in_presolve;
 static pdhcg_postsolve_status_t postsolve_outcome;
+static double recovery_error;
 
 static void check(int condition, const char *message)
 {
@@ -149,7 +150,7 @@ pdhcg_postsolve_status_t pdhcg_postsolve_detailed(const pdhcg_presolve_info_t *i
     double *y = calloc((size_t)original->num_constraints, sizeof(double));
     double *rc = calloc((size_t)original->num_variables, sizeof(double));
     for (int i = 0; i < n; ++i)
-        x[(n == 1 ? 5 : 3) + i] = result->primal_solution[i];
+        x[(n == 1 ? 5 : 3) + i] = result->primal_solution[i] + recovery_error;
     if (with_qcqp)
     {
         x[6] = sqrt(2.0) * x[5];
@@ -164,7 +165,7 @@ pdhcg_postsolve_status_t pdhcg_postsolve_detailed(const pdhcg_presolve_info_t *i
     result->reduced_cost = rc;
     result->num_variables = original->num_variables;
     result->num_constraints = original->num_constraints;
-    return postsolve_outcome; /* PRIMAL_ONLY keeps the zero duals above. */
+    return postsolve_outcome; /* With PRIMAL_ONLY the zero duals above are only a start. */
 }
 
 int pdhcg_postsolve(const pdhcg_presolve_info_t *info, pdhcg_result_t *result, const qp_problem_t *original)
@@ -248,9 +249,6 @@ static void check_pipeline(int order, int affine, int qcqp, int early, pdhcg_pos
           "pipeline calls presolve, postsolve and cleanup exactly as required");
     if (outcome == PDHCG_POSTSOLVE_FAILED)
         check(result == NULL, "failed postsolve does not return a reduced-space result");
-    else if (outcome == PDHCG_POSTSOLVE_PRIMAL_ONLY)
-        check(result && result->termination_reason == TERMINATION_REASON_UNSPECIFIED,
-              "primal-only postsolve keeps the recovered primal but not the optimal status");
     else
         check(result && result->termination_reason == TERMINATION_REASON_OPTIMAL,
               "reduced PSD solve reaches optimality");
@@ -280,6 +278,10 @@ int main(void)
     check_pipeline(2, 0, 0, 1, PDHCG_POSTSOLVE_OK);
     check_pipeline(2, 0, 0, 0, PDHCG_POSTSOLVE_PRIMAL_ONLY);
     check_pipeline(2, 0, 0, 0, PDHCG_POSTSOLVE_FAILED);
+    /* A recovered point that misses the tolerances is only a start for the original problem. */
+    recovery_error = 1e-2;
+    check_pipeline(1, 0, 0, 0, PDHCG_POSTSOLVE_OK);
+    check_pipeline(2, 0, 0, 0, PDHCG_POSTSOLVE_OK);
     printf("conic presolve pipeline: %s\n", failures ? "FAIL" : "PASS");
     return failures ? EXIT_FAILURE : EXIT_SUCCESS;
 }

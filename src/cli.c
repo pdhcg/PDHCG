@@ -185,7 +185,7 @@ void print_usage(const char *prog_name)
     fprintf(stderr, "      --eps_infeasible <float> Infeasibility certificate tolerance (default: 1e-10).\n");
     fprintf(stderr, "  -f, --feasibility_polishing Enable feasibility polishing (default: disabled).\n");
     fprintf(stderr, "      --eps_feas_polish <float> Relative feasibility polishing tolerance (default: 1e-6).\n");
-    fprintf(stderr, "      --presolve <0|1>     Enable PreFOS presolve when built (default: 0).\n");
+    fprintf(stderr, "      --presolve <0|1>     Presolve with Spruce when built with it (default: 0).\n");
     fprintf(stderr, "      --curtis_reid_iter   Iterations for Curtis-Reid scaling (default: 0, disabled).\n");
     fprintf(stderr, "      --l_inf_ruiz_iter    Iterations for L-inf Ruiz rescaling (default: 10).\n");
     fprintf(stderr, "      --no_pock_chambolle  Disable Pock-Chambolle rescaling (default: enabled).\n");

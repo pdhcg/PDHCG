@@ -64,8 +64,8 @@ function(pdhcg_add_device device)
         list(APPEND sources "${PROJECT_SOURCE_DIR}/distributed/distributed_ops_stub.c"
                             "${PROJECT_SOURCE_DIR}/distributed/distributed_conic_stub.c")
     endif()
-    if(PDHCG_COMPILE_PREFOS)
-        list(APPEND libraries PreFOS::PreFOS)
+    if(PDHCG_COMPILE_SPRUCE)
+        list(APPEND libraries Spruce::spruce)
     endif()
 
     add_library(${objects} OBJECT ${sources})

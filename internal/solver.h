@@ -41,6 +41,16 @@ extern "C"
                                                       pdhcg_result_t *result,
                                                       const qp_problem_t *original_problem);
 
+    /* The original problem from a recovered point, with what is left of the limits. */
+    void pdhcg_resume_problem(const pdhcg_result_t *recovered,
+                              const qp_problem_t *original,
+                              const pdhg_parameters_t *params,
+                              qp_problem_t *resumed,
+                              pdhg_parameters_t *remaining);
+
+    /* The later result with the effort of both; frees the earlier one. */
+    pdhcg_result_t *pdhcg_join_results(pdhcg_result_t *recovered, pdhcg_result_t *resumed);
+
 #ifdef __cplusplus
 }
 #endif
