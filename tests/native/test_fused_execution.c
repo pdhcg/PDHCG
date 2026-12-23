@@ -344,7 +344,8 @@ static void check_execution(bool dense, int evaluation_frequency)
     double expected_x[VARIABLES], expected_y[CONSTRAINTS], expected_rx[VARIABLES], expected_ry[CONSTRAINTS];
     expected_first_step(problem, states[0], params.reflection_coefficient,
                          expected_x, expected_y, expected_rx, expected_ry);
-    const int batches[] = {1, 7, evaluation_frequency - 1, 3, evaluation_frequency - 1, 1};
+    const int early = check_interval(0, evaluation_frequency) - 1;
+    const int batches[] = {1, 7, evaluation_frequency - 1, 3, evaluation_frequency - 1, 1, early, early};
     for (size_t batch = 0; batch < sizeof(batches) / sizeof(batches[0]); ++batch)
     {
         if (batch == 3)
@@ -372,6 +373,8 @@ static void check_execution(bool dense, int evaluation_frequency)
         pdhcg_device_fused_execute(states[1], &params, batches[batch]);
         if (batches[batch] == evaluation_frequency - 1)
             check(context->graph != NULL, "evaluation-period batch uses a CUDA graph");
+        if (batches[batch] == early)
+            check(context->early_graph != NULL, "early batch uses its own CUDA graph");
         if (graph)
             check(context->graph == graph, "execution retains the same CUDA graph");
         else if (batches[batch] < evaluation_frequency - 1)

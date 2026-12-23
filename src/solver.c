@@ -123,8 +123,9 @@ pdhcg_result_t *optimize(const pdhg_parameters_t *input_params, const qp_problem
         bool do_restart =
             should_do_adaptive_restart(state, &params->restart_params, params->termination_evaluation_frequency);
         int iterations = params->termination_criteria.iteration_limit - state->total_count;
-        if (iterations > params->termination_evaluation_frequency)
-            iterations = params->termination_evaluation_frequency;
+        int interval = check_interval(state->total_count, params->termination_evaluation_frequency);
+        if (iterations > interval)
+            iterations = interval;
         if (do_restart)
             perform_restart(state, params);
 

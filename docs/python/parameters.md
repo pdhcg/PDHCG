@@ -36,7 +36,7 @@ thread configuration are documented under [devices](../devices.md).
 | `OptimalityTol` | `eps_optimal_relative` | float | 1e-4 | Relative optimality tolerance |
 | `FeasibilityTol` | `eps_feasible_relative` | float | 1e-4 | Relative feasibility tolerance |
 | `InfeasibleTol` | `eps_infeasible` | float | 1e-10 | Infeasibility certificate tolerance |
-| `TermCheckFreq` | `termination_evaluation_frequency` | int | 200 | Iterations between termination checks |
+| `TermCheckFreq` | `termination_evaluation_frequency` | int | 200 | Iterations between termination checks, denser at the start |
 | `OptimalityNorm` | `optimality_norm` | str | "linf" | Residual norm: "l2" or "linf" |
 | — | `feasibility_polishing` | bool | False | Enable feasibility polishing |
 | — | `eps_feas_polish_relative` | float | 1e-6 | Relative polishing tolerance |

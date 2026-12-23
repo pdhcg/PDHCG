@@ -542,9 +542,9 @@ static void fused_iterations(pdhg_solver_state_t *state, const pdhg_parameters_t
         direct_iterations(state, params, iterations);
 }
 
-static void capture_iterations(pdhg_solver_state_t *state,
-                               const pdhg_parameters_t *params,
-                               int iterations)
+static void *capture_iterations(pdhg_solver_state_t *state,
+                                const pdhg_parameters_t *params,
+                                int iterations)
 {
     fused_context_t *context = state->inner_solver->fused_context;
     cudaStream_t stream = (cudaStream_t)context->stream;
@@ -554,8 +554,8 @@ static void capture_iterations(pdhg_solver_state_t *state,
     cudaGraphExec_t executable = NULL;
     CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
     CUDA_CHECK(cudaGraphInstantiate(&executable, graph, NULL, NULL, 0));
-    context->graph = executable;
     CUDA_CHECK(cudaGraphDestroy(graph));
+    return executable;
 }
 
 extern "C" fused_context_t *pdhcg_device_fused_create(const pdhg_solver_state_t *state)
@@ -669,13 +669,19 @@ extern "C" void pdhcg_device_fused_execute(pdhg_solver_state_t *state,
                                stream));
 
     /* Keep PSD projections through cuSOLVER outside CUDA Graphs. */
-    bool use_graph = !state->cones.psd && !state->affine_cones.psd &&
-        iterations == params->termination_evaluation_frequency - 1;
-    if (use_graph)
+    void **graph = NULL;
+    if (!state->cones.psd && !state->affine_cones.psd)
     {
-        if (context->graph == NULL)
-            capture_iterations(state, params, iterations);
-        CUDA_CHECK(cudaGraphLaunch((cudaGraphExec_t)context->graph, stream));
+        if (iterations == params->termination_evaluation_frequency - 1)
+            graph = &context->graph;
+        else if (iterations == check_interval(0, params->termination_evaluation_frequency) - 1)
+            graph = &context->early_graph;
+    }
+    if (graph)
+    {
+        if (*graph == NULL)
+            *graph = capture_iterations(state, params, iterations);
+        CUDA_CHECK(cudaGraphLaunch((cudaGraphExec_t)*graph, stream));
     }
     else
         fused_iterations(state, params, iterations);
@@ -696,6 +702,8 @@ extern "C" void pdhcg_device_fused_destroy(fused_context_t *context)
         return;
     if (context->graph != NULL)
         CUDA_CHECK(cudaGraphExecDestroy((cudaGraphExec_t)context->graph));
+    if (context->early_graph != NULL)
+        CUDA_CHECK(cudaGraphExecDestroy((cudaGraphExec_t)context->early_graph));
     if (context->split_rule)
         DEVICE_CHECK(pdhcg_device_free(context->split_rule));
     if (context->spmv_ctx)

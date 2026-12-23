@@ -126,7 +126,8 @@ typedef struct
     pdhcg_device_vector_t vec_product;
     void *stream;
     void *ready;
-    void *graph;
+    void *graph;       /* a full evaluation period */
+    void *early_graph; /* a shorter early one (check_interval) */
     /* Split only: {a, b, c, d} in w+ = a w + b (2x+ - x) + c x and G w = Q w - d w. On the device, so a captured
        graph follows restarts. */
     double *split_rule;

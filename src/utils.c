@@ -370,10 +370,27 @@ void check_termination_criteria(pdhg_solver_state_t *solver_state, const termina
     }
 }
 
+/* Checks are denser over the first five periods. One still ends the first period, for the first restart. */
+int check_interval(int total_count, int termination_evaluation_frequency)
+{
+    const int period = termination_evaluation_frequency;
+    int interval = period;
+    if (period > 40 && total_count / 5 < period)
+        interval = period / 5 > 40 ? period / 5 : 40;
+    if (total_count < period && interval > period - total_count)
+        interval = period - total_count;
+    return interval;
+}
+
 bool should_do_adaptive_restart(pdhg_solver_state_t *solver_state,
                                 const restart_parameters_t *restart_params,
                                 int termination_evaluation_frequency)
 {
+    /* The phases of nonconvex Q count restarts, so those keep the full period. */
+    const split_context_t *split = solver_state->inner_solver->split;
+    if (split && split->nonconvex && solver_state->total_count % termination_evaluation_frequency != 0)
+        return false;
+
     bool do_restart = false;
     if (solver_state->total_count == termination_evaluation_frequency)
     {
