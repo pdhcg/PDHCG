@@ -25,6 +25,7 @@ static pdhcg_result_t *solve_with_mode(qp_problem_t *problem, non_diagonal_quadr
     set_default_parameters(&parameters);
     parameters.verbose = 0;
     parameters.non_diagonal_quadratic_mode = mode;
+    parameters.termination_criteria.iteration_limit = 1000000;
     parameters.termination_criteria.eps_optimal_relative = 1e-8;
     parameters.termination_criteria.eps_feasible_relative = 1e-8;
     parameters.termination_criteria.time_sec_limit = 10.0;
@@ -403,11 +404,42 @@ static int diagonal_q_with_mixed_cones_matches_direct(void)
     return pass;
 }
 
+/* HS268: x* = (1, 2, -1, 3, -4) and all but one row stay strictly inactive, so the primal residual can be exactly zero
+   while the primal weight still has to adapt. */
+static int inactive_rows_keep_adapting(void)
+{
+    static const double q[] = {20394.0, -24908.0, -2026.0, 3896.0,  658.0,   -24908.0, 41818.0, -3466.0, -9828.0,
+                               -372.0,  -2026.0,  -3466.0, 3510.0,  2178.0,  -348.0,   3896.0,  -9828.0, 2178.0,
+                               3030.0,  -44.0,    658.0,   -372.0,  -348.0,  -44.0,    54.0};
+    static const double a[] = {-1.0, -1.0, -1.0, -1.0, -1.0, 10.0, 10.0, -3.0, 5.0,  4.0,  -8.0, 1.0, -2.0,
+                               -5.0, 3.0,  8.0,  -1.0, 2.0,  5.0,  -3.0, -4.0, -2.0, 3.0,  -5.0, 1.0};
+    static const double c[] = {18340.0, -34198.0, 4542.0, 8672.0, 86.0};
+    static const double row_lower[] = {-5.0, 20.0, -40.0, 11.0, -30.0};
+    static const double solution[] = {1.0, 2.0, -1.0, 3.0, -4.0};
+    matrix_desc_t Q = {.m = 5, .n = 5, .fmt = matrix_dense};
+    matrix_desc_t A = {.m = 5, .n = 5, .fmt = matrix_dense};
+    Q.data.dense.A = q;
+    A.data.dense.A = a;
+    qp_problem_t *problem = create_qp_problem(
+        c, &Q, NULL, NULL, &A, row_lower, NULL, NULL, NULL, NULL, 0, NULL, NULL, NULL, 0, NULL);
+    if (!problem)
+        return 0;
+    pdhcg_result_t *result = solve_with_mode(problem, NON_DIAGONAL_QUADRATIC_SPLIT);
+    int pass = result && result->termination_reason == TERMINATION_REASON_OPTIMAL;
+    for (int i = 0; i < 5 && pass; ++i)
+        pass = fabs(result->primal_solution[i] - solution[i]) < 1e-2;
+    if (!pass)
+        fprintf(stderr, "split test: inactive rows failed after %d iterations\n", result ? result->total_count : -1);
+    pdhcg_result_free(result);
+    qp_problem_free(problem);
+    return pass;
+}
+
 int main(void)
 {
     int pass = sparse_q_matches_inner() && lowrank_q_solves() && nonconvex_q_reaches_kkt() &&
         nonconvex_q_with_soc_reaches_kkt() && dominant_directions_reach_kkt() &&
-        diagonal_q_with_mixed_cones_matches_direct();
+        diagonal_q_with_mixed_cones_matches_direct() && inactive_rows_keep_adapting();
     printf("%s\n", pass ? "PASS" : "FAIL");
     return pass ? 0 : 1;
 }

@@ -1131,10 +1131,16 @@ void perform_restart(pdhg_solver_state_t *state, const pdhg_parameters_t *params
         dual_dist = sqrt(split_dwGdw / split->delta + split->delta * dual_dist * dual_dist);
     }
 
-    double ratio_infeas = state->relative_dual_residual / state->relative_primal_residual;
+    /* Diagonal Q with no active row: y stays at 0, up to rounding, and the weight should fall. */
+    bool diagonal = state->quadratic_objective_term->quad_obj_type == PDHCG_DIAG_Q;
+    if (diagonal)
+        dual_dist = fmax(dual_dist, 1e-4 * state->primal_weight * primal_dist);
 
-    if (primal_dist > 1e-16 && dual_dist > 1e-16 && primal_dist < 1e12 && dual_dist < 1e12 && ratio_infeas > 1e-8 &&
-        ratio_infeas < 1e8)
+    /* With w or a diagonal Q one residual may vanish. Otherwise the two must be comparable. */
+    double ratio_infeas = state->relative_dual_residual / state->relative_primal_residual;
+    bool comparable = split || diagonal || (ratio_infeas > 1e-8 && ratio_infeas < 1e8);
+
+    if (primal_dist > 1e-16 && dual_dist > 1e-16 && primal_dist < 1e12 && dual_dist < 1e12 && comparable)
     {
         double error = log(dual_dist) - log(primal_dist) - log(state->primal_weight);
         state->primal_weight_error_sum *= params->restart_params.i_smooth;

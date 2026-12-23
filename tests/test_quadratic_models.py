@@ -183,3 +183,16 @@ def test_sparse_diagonal_middle_matches_vector(solver_device):
     d = np.array([0.3, 1.7, 0.9, 2.4, 0.5, 1.1])
     assert_close(solve(solver_device, r, a, c, b, d=d)[0],
                  solve(solver_device, r, a, c, b, d=sp.diags(d).tocsr())[0])
+
+
+@pytest.mark.parametrize("rows", [0, 1])
+@pytest.mark.parametrize("cost, weight", [(1e3, 1.0), (1e6, 1.0), (1.0, 1e-4)])
+def test_diagonal_without_active_rows(solver_device, cost, weight, rows):
+    # min 0.5 weight x^2 - cost x, with or without the row x >= 0.
+    matrix = dict(constraint_matrix=np.ones((1, 1)), constraint_lower_bound=[0.0]) if rows else {}
+    model = configure(Model(
+        objective_vector=[-cost], objective_matrix=sp.diags([weight]).tocsr(), **matrix,
+    ), iteration_limit=1000)
+    model.optimize(device=solver_device)
+    assert model.Status == "OPTIMAL"
+    assert model.X[0] == pytest.approx(cost / weight, rel=1e-5)
