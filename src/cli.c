@@ -101,7 +101,7 @@ void save_solution(const double *data, int size, const char *output_dir, const c
 
     for (int i = 0; i < size; ++i)
     {
-        fprintf(outfile, "%.10g\n", data[i]);
+        fprintf(outfile, "%.17g\n", data[i]);
     }
 
     fclose(outfile);
