@@ -365,7 +365,8 @@ static qp_problem_t *make_local_affine_soc_problem(void)
         objective, NULL, NULL, NULL, &A, NULL, NULL, NULL, NULL, NULL, 0, NULL, &F, offset, 1, &cone);
 }
 
-/* min -x0 - x1 - x2 - x3 subject to x0^2 + x1^2 <= 1, x2 + x2^2 + 2 x3^2 <= 1, x2 <= 3 and x0 - x3 <= 5. */
+/* min -x0 - x1 - x2 - x3 subject to x0^2 + x1^2 <= 1, x2 + x2^2 + 2 x3^2 <= 1, x2 <= 3 and x0 - x3 <= 5. One quadratic
+   row becomes a cone on the variables, the other one stays on the rows. */
 static qp_problem_t *make_qcqp_problem(void)
 {
     const double objective[] = {-1.0, -1.0, -1.0, -1.0};

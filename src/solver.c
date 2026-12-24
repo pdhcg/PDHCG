@@ -158,16 +158,22 @@ bool pdhcg_reformulate(const qp_problem_t *given, const pdhg_parameters_t *param
         reformulation->conic = conic;
         reformulation->problem = conic;
     }
+    reformulation->placement = place_balls_on_variables(reformulation->problem);
+    if (reformulation->placement)
+        reformulation->problem = reformulation->placement->problem;
     return true;
 }
 
 void pdhcg_restore_result(pdhcg_result_t *result, const reformulation_t *reformulation)
 {
+    const qp_problem_t *conic = reformulation->conic ? reformulation->conic : reformulation->given;
+    restore_placed_balls(result, conic, reformulation->placement);
     restore_qcqp_result(result, reformulation->given, reformulation->conic);
 }
 
 void pdhcg_reformulation_free(reformulation_t *reformulation)
 {
+    ball_placement_free(reformulation->placement);
     qp_problem_free(reformulation->conic);
 }
 

@@ -17,6 +17,7 @@ limitations under the License.
 
 #pragma once
 
+#include "ball_placement.h"
 #include "pdhcg_types.h"
 #include "presolve_wrapper.h"
 #include <stdbool.h>
@@ -33,11 +34,12 @@ extern "C"
         PDHCG_POSTSOLVE_PRIMAL_ONLY, /* primal is in original space; dual fields are zero */
     } pdhcg_postsolve_status_t;
 
-    /* The problem that is solved in place of the given one: quadratic rows are cones. */
+    /* The problem that is solved in place of the given one: quadratic rows are cones, and balls lie on the variables. */
     typedef struct
     {
         const qp_problem_t *given;
-        qp_problem_t *conic; /* NULL without quadratic rows */
+        qp_problem_t *conic;         /* NULL without quadratic rows */
+        ball_placement_t *placement; /* NULL without balls */
         const qp_problem_t *problem;
     } reformulation_t;
 
