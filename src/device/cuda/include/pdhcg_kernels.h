@@ -64,18 +64,6 @@ extern "C"
                                                                int num_variables);
 
     // ======================================================================
-    // Advanced Metrics & Reduced Costs
-    // ======================================================================
-
-    __global__ void compute_and_rescale_reduced_cost_kernel(double *reduced_cost,
-                                                            const double *objective,
-                                                            const double *dual_product,
-                                                            const double *variable_rescaling,
-                                                            const double objective_vector_rescaling,
-                                                            const double constraint_bound_rescaling,
-                                                            int n_vars);
-
-    // ======================================================================
     // Primal Updates
     // ======================================================================
 
@@ -385,6 +373,7 @@ extern "C"
                                                                const double constraint_bound_rescaling,
                                                                const double *__restrict__ variable_lower_bound,
                                                                const double *__restrict__ variable_upper_bound,
+                                                               const unsigned char *coordinate_type,
                                                                int n_vars);
 
 #ifdef __cplusplus

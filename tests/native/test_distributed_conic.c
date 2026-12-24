@@ -404,6 +404,47 @@ static qp_problem_t *make_qcqp_problem(void)
     return problem;
 }
 
+/* Before convergence too, the reduced cost is 0 for x0, which is free, the whole gradient on the cone (x1, x2, x3) and
+   its positive part for x4 >= 0. */
+static int check_reduced_costs(pdhg_parameters_t parameters, int rank, bool quadratic)
+{
+    enum
+    {
+        N = 5
+    };
+    const double c[N] = {-7.0, -3.0, -4.0, 1.0, 2.0}, a[2 * N] = {1, 0, 0, 1, 1, 0, 1, 2, 0, 1}, b[] = {6.0, 3.0};
+    const double lower[N] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY, 0.0};
+    double identity[N * N] = {0};
+    for (int i = 0; i < N; ++i)
+        identity[i * (N + 1)] = 1.0;
+    matrix_desc_t Q = {.m = N, .n = N, .fmt = matrix_dense, .data.dense.A = identity};
+    matrix_desc_t A = {.m = 2, .n = N, .fmt = matrix_dense, .data.dense.A = a};
+    cone_spec_t cone = {.type = CONE_STANDARD_SOC, .start_idx = 1, .v_dim = 1};
+    qp_problem_t *problem = NULL;
+    if (rank == 0)
+        problem = create_qp_problem(
+            c, quadratic ? &Q : NULL, NULL, NULL, &A, b, b, lower, NULL, NULL, 1, &cone, NULL, NULL, 0, NULL);
+    parameters.termination_criteria.iteration_limit = 5;
+    pdhcg_result_t *result = solve_qp_problem_distributed(&parameters, problem);
+    int failed = 0;
+    if (rank == 0)
+    {
+        failed = !result;
+        for (int i = 0; !failed && i < N; ++i)
+        {
+            const double *x = result->primal_solution, *y = result->dual_solution;
+            double gradient = c[i] + (quadratic ? x[i] : 0.0) - a[i] * y[0] - a[N + i] * y[1];
+            double expected = i == 0 ? 0.0 : (i == N - 1 ? fmax(gradient, 0.0) : gradient);
+            failed = fabs(result->reduced_cost[i] - expected) > 1e-12;
+        }
+        if (failed)
+            fprintf(stderr, "distributed reduced costs are wrong (quadratic objective: %d)\n", quadratic);
+        pdhcg_result_free(result);
+        qp_problem_free(problem);
+    }
+    return failed;
+}
+
 int main(int argc, char **argv)
 {
     MPI_Init(&argc, &argv);
@@ -641,6 +682,9 @@ int main(int argc, char **argv)
             pdhcg_result_free(result);
             qp_problem_free(problem);
         }
+
+        failed |= check_reduced_costs(parameters, rank, false);
+        failed |= check_reduced_costs(parameters, rank, true);
 
         parameters.termination_evaluation_frequency = 1;
         parameters.termination_criteria.iteration_limit = 1;

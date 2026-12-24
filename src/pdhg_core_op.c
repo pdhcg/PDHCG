@@ -1659,6 +1659,7 @@ pdhcg_result_t *create_result_from_state(pdhg_solver_state_t *state, const qp_pr
                                                      state->constraint_bound_rescaling,
                                                      state->variable_lower_bound,
                                                      state->variable_upper_bound,
+                                                     state->cones.coordinate_type,
                                                      state->num_variables);
 
     rescale_solution(state);

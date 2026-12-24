@@ -20,41 +20,6 @@ limitations under the License.
 #include "pdhcg_kernels.h"
 #include <math.h>
 
-__global__ void compute_and_rescale_reduced_cost_kernel(double *reduced_cost,
-                                                        const double *objective,
-                                                        const double *dual_product,
-                                                        const double *variable_rescaling,
-                                                        const double objective_vector_rescaling,
-                                                        const double constraint_bound_rescaling,
-                                                        int n_vars)
-{
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n_vars)
-    {
-        reduced_cost[i] = (objective[i] - dual_product[i]) * variable_rescaling[i] / objective_vector_rescaling;
-    }
-}
-
-void pdhcg_device_compute_and_rescale_reduced_cost(double *reduced_cost,
-                                                   const double *objective,
-                                                   const double *dual_product,
-                                                   const double *variable_rescaling,
-                                                   const double objective_vector_rescaling,
-                                                   const double constraint_bound_rescaling,
-                                                   int n_vars)
-{
-    int count = n_vars;
-    if (count <= 0)
-        return;
-    compute_and_rescale_reduced_cost_kernel<<<(count + THREADS_PER_BLOCK - 1) / THREADS_PER_BLOCK, THREADS_PER_BLOCK>>>(reduced_cost,
-                                                                          objective,
-                                                                          dual_product,
-                                                                          variable_rescaling,
-                                                                          objective_vector_rescaling,
-                                                                          constraint_bound_rescaling,
-                                                                          n_vars);
-}
-
 __global__ void
 element_wise_mul_kernel(const double *__restrict__ A, const double *__restrict__ B, double *__restrict__ C, int n)
 {
@@ -1716,6 +1681,7 @@ __global__ void compute_and_rescale_reduced_cost_qp_kernel(double *__restrict__ 
                                                            const double constraint_bound_rescaling,
                                                            const double *__restrict__ variable_lower_bound,
                                                            const double *__restrict__ variable_upper_bound,
+                                                           const unsigned char *coordinate_type,
                                                            int n_vars)
 {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -1729,11 +1695,13 @@ __global__ void compute_and_rescale_reduced_cost_qp_kernel(double *__restrict__ 
 
         double rc = (grad_i - dual_product[i]) * variable_rescaling[i] / objective_vector_rescaling;
 
-        if (!isfinite(variable_lower_bound[i]))
+        /* On a cone it is the multiplier of the cone, whatever its sign. */
+        bool box = !coordinate_type || coordinate_type[i] == 0;
+        if (box && !isfinite(variable_lower_bound[i]))
         {
             rc = fmin(rc, 0.0);
         }
-        if (!isfinite(variable_upper_bound[i]))
+        if (box && !isfinite(variable_upper_bound[i]))
         {
             rc = fmax(rc, 0.0);
         }
@@ -1751,6 +1719,7 @@ void pdhcg_device_compute_and_rescale_reduced_cost_qp(double *__restrict__ reduc
                                                       const double constraint_bound_rescaling,
                                                       const double *__restrict__ variable_lower_bound,
                                                       const double *__restrict__ variable_upper_bound,
+                                                      const unsigned char *coordinate_type,
                                                       int n_vars)
 {
     int count = n_vars;
@@ -1765,5 +1734,6 @@ void pdhcg_device_compute_and_rescale_reduced_cost_qp(double *__restrict__ reduc
                                                                              constraint_bound_rescaling,
                                                                              variable_lower_bound,
                                                                              variable_upper_bound,
+                                                                             coordinate_type,
                                                                              n_vars);
 }

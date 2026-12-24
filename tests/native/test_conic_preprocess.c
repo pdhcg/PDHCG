@@ -440,7 +440,8 @@ static void check_psd2_solve(pdhg_parameters_t *params, int affine)
                 int slot = repeat == 2 && !affine ? permutation[i] : i;
                 check_value(result->primal_solution[slot], projected[i] - (affine ? offset[i] : 0), 3e-5,
                             "PSD2 solution agrees with the independent spectral projection");
-                check_value(result->reduced_cost[slot], 0, 3e-5, "free variable has zero bound reduced cost");
+                check_value(result->reduced_cost[slot], affine ? 0 : projected[i] - target[i], 3e-5,
+                            "reduced cost is the multiplier of the cone, and zero for a free variable");
                 if (affine)
                     check_value(result->dual_solution[repeat == 2 ? permutation[i] : i],
                                 projected[i] - target[i], 3e-5,

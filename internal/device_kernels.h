@@ -21,13 +21,6 @@ limitations under the License.
 extern "C"
 {
 #endif
-    void pdhcg_device_compute_and_rescale_reduced_cost(double *reduced_cost,
-                                                       const double *objective,
-                                                       const double *dual_product,
-                                                       const double *variable_rescaling,
-                                                       const double objective_vector_rescaling,
-                                                       const double constraint_bound_rescaling,
-                                                       int n_vars);
     void pdhcg_device_element_wise_mul(const double *__restrict__ A,
                                        const double *__restrict__ B,
                                        double *__restrict__ C,
@@ -331,6 +324,7 @@ extern "C"
                                                           const double constraint_bound_rescaling,
                                                           const double *__restrict__ variable_lower_bound,
                                                           const double *__restrict__ variable_upper_bound,
+                                                          const unsigned char *coordinate_type,
                                                           int n_vars);
 #ifdef __cplusplus
 }
