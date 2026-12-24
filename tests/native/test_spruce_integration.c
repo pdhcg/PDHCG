@@ -582,6 +582,38 @@ static int test_large_solution(double unit, bool shifted)
     return 0;
 }
 
+/* min 0.5 |X|^2 + <C, X> over PSD3 with X00 = 0, which presolve turns into PSD2: X01 and X02 vanish too. Their costs,
+   along an eigenvector of the solution, decide whether the PSD3 cone has a multiplier or only its face. */
+static int test_cone_face(bool attained)
+{
+    const double s5 = sqrt(5.0), length = sqrt(4.0 + (1.0 + s5) * (1.0 + s5));
+    const double small = 2.0 / length, large = (1.0 + s5) / length, sqrt2 = sqrt(2.0);
+    const double c[] = {
+        0.0, sqrt2 * (attained ? small : large), sqrt2 * (attained ? -large : small), -2.0, -2.0 * sqrt2, 0.0};
+    const double a[] = {1.0, 0.0, 0.0, 0.0, 0.0, 0.0}, zero[] = {0.0};
+    double q[36] = {0};
+    for (int i = 0; i < 6; ++i)
+        q[7 * i] = 1.0;
+    matrix_desc_t Q = {.m = 6, .n = 6, .fmt = matrix_dense, .data.dense.A = q};
+    matrix_desc_t A = {.m = 1, .n = 6, .fmt = matrix_dense, .data.dense.A = a};
+    const cone_spec_t cone = {.type = CONE_PSD, .start_idx = 0, .v_dim = 3};
+    qp_problem_t *problem =
+        create_qp_problem(c, &Q, NULL, NULL, &A, zero, zero, NULL, NULL, NULL, 1, &cone, NULL, NULL, 0, NULL);
+    CHECK(problem != NULL);
+    pdhg_parameters_t parameters = presolve_parameters();
+    pdhcg_result_t *result = solve_qp_problem(problem, &parameters);
+    CHECK(result != NULL && result->termination_reason == TERMINATION_REASON_OPTIMAL);
+    CHECK(result->num_reduced_variables == 3);
+    CHECK(fabs(result->primal_objective_value + 3.0 + s5) < 1e-5);
+    for (int i = 1; i < 6; ++i)
+        CHECK(fabs(result->reduced_cost[i] - (result->primal_solution[i] + c[i])) < 1e-5);
+    if (attained) /* the least that makes the multiplier positive semidefinite */
+        CHECK(fabs(result->reduced_cost[0] - 1.0 / (s5 - 1.0)) < 1e-4);
+    pdhcg_result_free(result);
+    qp_problem_free(problem);
+    return 0;
+}
+
 int main(void)
 {
     if (!pdhcg_presolve_available())
@@ -630,6 +662,10 @@ int main(void)
     if (test_affine_cone(CONE_STANDARD_SOC, 2, 4) || test_affine_cone(CONE_ROTATED_SOC, 2, 4) ||
         test_affine_cone(CONE_EXPONENTIAL, 1, 3) || test_affine_cone(CONE_POWER, 1, 3) ||
         test_affine_cone(CONE_PSD, 3, 6))
+        return 1;
+    printf("face of a cone...\n");
+    fflush(stdout);
+    if (test_cone_face(true) || test_cone_face(false))
         return 1;
     printf("shift to the bounds...\n");
     fflush(stdout);

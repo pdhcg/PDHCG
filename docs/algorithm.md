@@ -301,6 +301,10 @@ off.
 With [`Presolve`](python/parameters.md#execution-and-logging), the stopping test
 and the reported residuals refer to the presolved problem.
 
+When the constraints confine a cone to one of its faces, presolve replaces the
+cone by that face. A cone without a multiplier of its own then gets one from the
+dual of the face.
+
 The residual of the rows is relative to their bounds. When $x$ is much larger,
 rounding errors can keep it above the tolerance. Presolve then solves for
 $\tilde x=x-r$, where $r$ is the point of $[\ell_v,u_v]$ nearest 0, and the

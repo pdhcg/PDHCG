@@ -316,8 +316,6 @@ static SpruceOptions *create_options(const SpruceProblem *problem, const pdhg_pa
         spruce_options_set(options, "rule_elimination", 0.0);
         spruce_options_set(options, "rule_block_elimination", 0.0);
     }
-    /* The multiplier of a face need not be one of the whole cone. */
-    spruce_options_set(options, "rule_cone_faces", 0.0);
     if (params && params->num_threads > 0)
         spruce_options_set(options, "threads", fmin(params->num_threads, 64.0));
     return options;
@@ -747,9 +745,17 @@ pdhcg_postsolve_status_t pdhcg_postsolve_detailed(const pdhcg_presolve_info_t *i
     pdhcg_postsolve_status_t outcome = PDHCG_POSTSOLVE_OK;
     if (spruce_recover(presolver, &request, &point, &recovered) != SPRUCE_OK)
     {
-        request.kind = SPRUCE_PRIMAL;
-        outcome = spruce_recover(presolver, &request, &point, &recovered) == SPRUCE_OK ? PDHCG_POSTSOLVE_PRIMAL_ONLY
-                                                                                       : PDHCG_POSTSOLVE_FAILED;
+        /* A cone that presolve restricted to a face may have no multiplier of its own, only one of the face. */
+        request.face_normals = 1;
+        if (spruce_recover(presolver, &request, &point, &recovered) == SPRUCE_OK)
+            fprintf(stderr,
+                    "Warning: presolve reduced a cone to a face, and its multiplier holds for that face only.\n");
+        else
+        {
+            request.kind = SPRUCE_PRIMAL;
+            outcome = spruce_recover(presolver, &request, &point, &recovered) == SPRUCE_OK ? PDHCG_POSTSOLVE_PRIMAL_ONLY
+                                                                                           : PDHCG_POSTSOLVE_FAILED;
+        }
     }
     free(reduced);
     if (outcome == PDHCG_POSTSOLVE_FAILED)
