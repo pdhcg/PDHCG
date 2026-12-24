@@ -133,10 +133,10 @@ int main(int argc, char **argv)
     }
 
     char magic[8];
-    int32_t header[18];
+    int32_t header[16];
     double objective_constant;
-    if (!read_exact(stream, magic, 1, sizeof(magic)) || memcmp(magic, "PDHQCQ1", 7) != 0 ||
-        !read_exact(stream, header, sizeof(int32_t), 18) || !read_exact(stream, &objective_constant, sizeof(double), 1))
+    if (!read_exact(stream, magic, 1, sizeof(magic)) || memcmp(magic, "PDHQCQ2", 7) != 0 ||
+        !read_exact(stream, header, sizeof(int32_t), 16) || !read_exact(stream, &objective_constant, sizeof(double), 1))
     {
         fprintf(stderr, "invalid or truncated model header: %s\n", path);
         fclose(stream);
@@ -148,8 +148,6 @@ int main(int argc, char **argv)
     int a_nnz = header[3];
     int q_nnz = header[4];
     int num_cones = header[5];
-    int has_fixed = header[13];
-    int has_primal = header[14];
     if (n <= 0 || m < 0 || a_nnz < 0 || q_nnz < 0 || num_cones < 0)
     {
         fprintf(stderr, "unsupported model dimensions\n");
@@ -162,6 +160,7 @@ int main(int argc, char **argv)
     double *ubx = checked_calloc((size_t)n, sizeof(double));
     double *lbc = checked_calloc((size_t)m, sizeof(double));
     double *ubc = checked_calloc((size_t)m, sizeof(double));
+    double *offset = checked_calloc((size_t)m, sizeof(double));
     int *a_row = checked_calloc((size_t)m + 1, sizeof(int));
     int *a_col = checked_calloc((size_t)a_nnz, sizeof(int));
     double *a_val = checked_calloc((size_t)a_nnz, sizeof(double));
@@ -171,12 +170,11 @@ int main(int argc, char **argv)
     int *cone_start = checked_calloc((size_t)num_cones, sizeof(int));
     int *cone_vdim = checked_calloc((size_t)num_cones, sizeof(int));
     cone_type_t *cone_type = checked_calloc((size_t)num_cones, sizeof(cone_type_t));
-    char *fixed = has_fixed ? checked_calloc((size_t)n, sizeof(char)) : NULL;
-    double *primal = has_primal ? checked_calloc((size_t)n, sizeof(double)) : NULL;
+    double *primal = NULL;
 
     int ok = read_exact(stream, c, sizeof(double), (size_t)n) && read_exact(stream, lbx, sizeof(double), (size_t)n) &&
         read_exact(stream, ubx, sizeof(double), (size_t)n) && read_exact(stream, lbc, sizeof(double), (size_t)m) &&
-        read_exact(stream, ubc, sizeof(double), (size_t)m) &&
+        read_exact(stream, ubc, sizeof(double), (size_t)m) && read_exact(stream, offset, sizeof(double), (size_t)m) &&
         read_exact(stream, a_row, sizeof(int32_t), (size_t)m + 1) &&
         read_exact(stream, a_col, sizeof(int32_t), (size_t)a_nnz) &&
         read_exact(stream, a_val, sizeof(double), (size_t)a_nnz) &&
@@ -185,9 +183,7 @@ int main(int argc, char **argv)
         read_exact(stream, q_val, sizeof(double), (size_t)q_nnz) &&
         read_exact(stream, cone_start, sizeof(int32_t), (size_t)num_cones) &&
         read_exact(stream, cone_vdim, sizeof(int32_t), (size_t)num_cones) &&
-        read_exact(stream, cone_type, sizeof(int32_t), (size_t)num_cones) &&
-        (!has_fixed || read_exact(stream, fixed, sizeof(char), (size_t)n)) &&
-        (!has_primal || read_exact(stream, primal, sizeof(double), (size_t)n));
+        read_exact(stream, cone_type, sizeof(int32_t), (size_t)num_cones);
     fclose(stream);
     if (!ok)
     {
@@ -196,21 +192,32 @@ int main(int argc, char **argv)
     }
     if (getenv("PDHCG_PROJECT_BOX_START"))
     {
-        if (!primal)
-            primal = checked_calloc((size_t)n, sizeof(double));
+        primal = checked_calloc((size_t)n, sizeof(double));
         for (int i = 0; i < n; ++i)
-            primal[i] = fmax(lbx[i], fmin(primal[i], ubx[i]));
+            primal[i] = fmax(lbx[i], fmin(0.0, ubx[i]));
     }
 
     matrix_desc_t A;
     memset(&A, 0, sizeof(A));
-    A.m = m;
+    /* The affine cones cover the last rows. */
+    int num_scalar = num_cones > 0 ? cone_start[0] : m;
+    int scalar_nnz = a_row[num_scalar];
+    int *f_row = checked_calloc((size_t)(m - num_scalar) + 1, sizeof(int));
+    for (int i = 0; i <= m - num_scalar; ++i)
+        f_row[i] = a_row[num_scalar + i] - scalar_nnz;
+    A.m = num_scalar;
     A.n = n;
     A.fmt = matrix_csr;
-    A.data.csr.nnz = a_nnz;
+    A.data.csr.nnz = scalar_nnz;
     A.data.csr.row_ptr = a_row;
     A.data.csr.col_ind = a_col;
     A.data.csr.vals = a_val;
+    matrix_desc_t F = A;
+    F.m = m - num_scalar;
+    F.data.csr.nnz = a_nnz - scalar_nnz;
+    F.data.csr.row_ptr = f_row;
+    F.data.csr.col_ind = a_col + scalar_nnz;
+    F.data.csr.vals = a_val + scalar_nnz;
 
     matrix_desc_t Q;
     memset(&Q, 0, sizeof(Q));
@@ -226,12 +233,10 @@ int main(int argc, char **argv)
     for (int i = 0; i < num_cones; ++i)
     {
         specs[i].type = cone_type[i];
-        specs[i].start_idx = cone_start[i];
+        specs[i].start_idx = cone_start[i] - num_scalar;
         specs[i].v_dim = cone_vdim[i];
-        specs[i].is_fixed = (fixed && !getenv("PDHCG_IGNORE_FIXED_MASK")) ? fixed + cone_start[i] : NULL;
     }
 
-    int effective_num_cones = getenv("PDHCG_IGNORE_CONES") ? 0 : num_cones;
     qp_problem_t *problem = create_qp_problem(c,
                                               q_nnz > 0 ? &Q : NULL,
                                               NULL,
@@ -242,18 +247,18 @@ int main(int argc, char **argv)
                                               lbx,
                                               ubx,
                                               &objective_constant,
-                                              effective_num_cones,
-                                              specs,
-                                              NULL,
-                                              NULL,
                                               0,
-                                              NULL);
+                                              NULL,
+                                              num_cones > 0 ? &F : NULL,
+                                              num_cones > 0 ? offset + num_scalar : NULL,
+                                              num_cones,
+                                              num_cones > 0 ? specs : NULL);
     if (!problem)
     {
         fprintf(stderr, "create_qp_problem failed\n");
         return 1;
     }
-    if (primal && !getenv("PDHCG_IGNORE_START"))
+    if (primal)
         set_start_values(problem, primal, NULL);
     if (verbose >= 2)
         print_host_sanity(problem);
@@ -263,6 +268,8 @@ int main(int argc, char **argv)
     free(ubx);
     free(lbc);
     free(ubc);
+    free(offset);
+    free(f_row);
     free(a_row);
     free(a_col);
     free(a_val);
@@ -272,7 +279,6 @@ int main(int argc, char **argv)
     free(cone_start);
     free(cone_vdim);
     free(cone_type);
-    free(fixed);
     free(primal);
     free(specs);
 

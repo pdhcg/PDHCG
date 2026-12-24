@@ -83,25 +83,66 @@ typedef enum
 {
     INNER_SOLVER_DIRECT = 0,
     INNER_SOLVER_INNER_LOOP,
-    INNER_SOLVER_LINEARIZED
+    INNER_SOLVER_SPLIT,
+    INNER_SOLVER_DUAL_BLOCK
 } inner_solver_mode_t;
 
+typedef struct dual_block_context_s dual_block_context_t;
+
+/* Split update, Q = D + G with D diagonal in the prox and G lifted with w (docs/algorithm.md):
+       x+ = proj( (x/tau - (c + G w - A'y)) / (1/tau + D) )
+       w+ = (w + beta (2x+ - x)) / (1 + beta),   tau = eta/omega, beta = eta*delta*omega, sigma = eta*omega/delta
+   Nonconvex Q starts with this rule and D = 0 (phase 0); phase 1 uses D = d I and w+ = w + theta (x+ - w). */
 typedef struct
 {
+    double *current_w;
+    double *initial_w;
+    double *reflected_w;
+    double *pdhg_w;
+    double *delta_w;
+    double *effective_objective; /* c + G w for the primal step */
+    double *prox_diagonal;       /* D */
+    double *lifted_diagonal;     /* G when Q is diagonal, else NULL */
+    double *norm_vector;         /* warm start of split_joint_norm */
+    double *norm_dual;           /* its scratch, constraint-sized */
+    double delta;                /* weight of w against y */
+    double lifted_norm;          /* upper bound on ||G|| */
+    double constraint_norm;      /* ||A|| */
+    double delta_center;         /* delta from the search; adaptation stays near it */
+    double center_norm;          /* joint norm at delta_center, 0 when not searched */
+    double prox_scalar;          /* d in phase 1, else 0 */
+    bool lifted;                 /* false when G = 0: no w */
+    bool shared_w;               /* current_w is state->current_lifted_solution */
+    bool weighted_projection;    /* D varies inside a cone block */
+    bool nonconvex;
+    int phase;                   /* nonconvex Q only */
+    int expansions;              /* phase 0: weighted count of expansive restarts */
+} split_context_t;
+
+/* Fused CUDA iterations of the direct and split updates. */
+typedef struct
+{
+    /* Split with a non-diagonal Q: [Q, -A'; R, 0] applied to [w; y] in one SpMV. */
     device_sparse_matrix_csr_t primal_matrix;
     pdhcg_spmv_ctx_t *spmv_ctx;
     pdhcg_device_vector_t vec_primal_dual_solution;
     pdhcg_device_vector_t vec_product;
     void *stream;
     void *ready;
-    void *graph;
-} linearized_context_t;
+    void *graph;       /* a full evaluation period */
+    void *early_graph; /* a shorter early one (check_interval) */
+    /* Split only: {a, b, c, d} in w+ = a w + b (2x+ - x) + c x and G w = Q w - d w. On the device, so a captured
+       graph follows restarts. */
+    double *split_rule;
+} fused_context_t;
 
 typedef struct
 {
     inner_solver_mode_t mode;
+    split_context_t *split;
+    dual_block_context_t *dual_block;
     bb_step_size_t *bb_step_size;
-    linearized_context_t *linearized_context;
+    fused_context_t *fused_context;
     double *primal_buffer;
     double tol;
     double min_tol;
@@ -183,6 +224,7 @@ typedef struct
     double *dual_product;
     double *initial_dual_solution;
     double *current_dual_solution; /* Tail view of the current_primal_solution allocation. */
+    double *current_lifted_solution; /* The split's w, after y in the same allocation; NULL without Q. */
     double *pdhg_dual_solution;
     double *reflected_dual_solution;
     double *primal_product;
@@ -252,6 +294,7 @@ typedef struct
     grid_context_t *grid_context;
 
     bool has_variable_cones;
+    bool has_primal_start; /* otherwise SOC and RSOC blocks start from a point of their own */
     cone_runtime_t cones;
     cone_runtime_t affine_cones;
     int num_original_variables;

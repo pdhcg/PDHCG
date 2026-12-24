@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-/* PDHCG optional PreFOS presolve adapter. */
+/* PDHCG's optional presolve with Spruce. */
 
 #ifndef PDHCG_PRESOLVE_WRAPPER_H
 #define PDHCG_PRESOLVE_WRAPPER_H
@@ -33,26 +33,33 @@ extern "C"
         PDHCG_PRESOLVE_STATUS_UNCHANGED = 0,
         PDHCG_PRESOLVE_STATUS_REDUCED,
         PDHCG_PRESOLVE_STATUS_PRIMAL_INFEASIBLE,
-        PDHCG_PRESOLVE_STATUS_ERROR,
+        PDHCG_PRESOLVE_STATUS_DUAL_INFEASIBLE,
         PDHCG_PRESOLVE_STATUS_NOT_AVAILABLE
     } pdhcg_presolve_status_t;
 
-    /* PreFOS types stay private to the adapter implementation. */
     typedef struct
     {
         void *presolver;
         qp_problem_t *reduced_problem;
+        int *position;        /* in reduced_problem, of each column the presolver kept */
+        int *affine_position; /* the same for the rows of its affine cones, after the linear ones */
+        double *shift;        /* to add to the reduced solution at each of those columns; NULL without one */
+        int num_reduced_variables;
+        int num_reduced_constraints;
+        int num_reduced_affine_rows;
+        int num_reduced_nonzeros;
+        double objective_constant; /* of the reduced problem */
         bool problem_solved_during_presolve;
         double presolve_time;
         pdhcg_presolve_status_t presolve_status;
-        int prefos_original_rows;
+        int num_presolver_rows; /* the linear ones, then one per fixed cone entry */
         double postsolve_tolerance;
     } pdhcg_presolve_info_t;
 
     /* Get the configured presolver version string. */
     const char *pdhcg_presolve_version(void);
 
-    /* Check whether PDHCG was compiled with PreFOS. */
+    /* Check whether PDHCG was compiled with Spruce. */
     int pdhcg_presolve_available(void);
 
     /* Get presolve status string */

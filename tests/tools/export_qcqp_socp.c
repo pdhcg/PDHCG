@@ -63,11 +63,6 @@ static int write_csr(FILE *f, const CsrComponent *csr, int rows, int nnz)
     return 0;
 }
 
-static int32_t one_if_nonnull(const void *p)
-{
-    return p ? 1 : 0;
-}
-
 static qp_problem_t *epigraph_objective_q_to_qc(const qp_problem_t *orig)
 {
     if (!orig)
@@ -278,15 +273,15 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    const char magic[8] = {'P', 'D', 'H', 'Q', 'C', 'Q', '1', '\0'};
-    int32_t header[18];
+    const char magic[8] = {'P', 'D', 'H', 'Q', 'C', 'Q', '2', '\0'};
+    int32_t header[16];
     memset(header, 0, sizeof(header));
-    header[0] = 1;
+    header[0] = 2;
     header[1] = prob->num_variables;
     header[2] = prob->num_constraints;
     header[3] = prob->constraint_matrix_num_nonzeros;
     header[4] = prob->objective_sparse_matrix_num_nonzeros;
-    header[5] = prob->cones.num_cones;
+    header[5] = prob->affine_cones.num_cones;
     header[6] = prob->num_original_variables;
     header[7] = transformed;
     header[8] = orig->num_variables;
@@ -294,30 +289,26 @@ int main(int argc, char **argv)
     header[10] = orig->constraint_matrix_num_nonzeros;
     header[11] = orig->objective_sparse_matrix_num_nonzeros;
     header[12] = orig->num_quadratic_constraints;
-    header[13] = one_if_nonnull(prob->cones.is_fixed);
-    header[14] = one_if_nonnull(prob->primal_start);
-    header[15] = (int32_t)form;
-    header[16] = prob->num_rank_lowrank_obj;
-    header[17] = prob->objective_lowrank_matrix_num_nonzeros + prob->objective_lowrank_middle_matrix_num_nonzeros;
+    header[13] = (int32_t)form;
+    header[14] = prob->num_rank_lowrank_obj;
+    header[15] = prob->objective_lowrank_matrix_num_nonzeros + prob->objective_lowrank_middle_matrix_num_nonzeros;
 
     int rc = 0;
     rc |= write_all(f, magic, sizeof(char), sizeof(magic));
-    rc |= write_all(f, header, sizeof(int32_t), 18);
+    rc |= write_all(f, header, sizeof(int32_t), 16);
     rc |= write_all(f, &prob->objective_constant, sizeof(double), 1);
     rc |= write_all(f, prob->objective_vector, sizeof(double), (size_t)prob->num_variables);
     rc |= write_all(f, prob->variable_lower_bound, sizeof(double), (size_t)prob->num_variables);
     rc |= write_all(f, prob->variable_upper_bound, sizeof(double), (size_t)prob->num_variables);
     rc |= write_all(f, prob->constraint_lower_bound, sizeof(double), (size_t)prob->num_constraints);
     rc |= write_all(f, prob->constraint_upper_bound, sizeof(double), (size_t)prob->num_constraints);
+    rc |= write_all(f, prob->affine_cone_offset, sizeof(double), (size_t)prob->num_constraints);
     rc |= write_csr(f, prob->constraint_matrix, prob->num_constraints, prob->constraint_matrix_num_nonzeros);
     rc |= write_csr(f, prob->objective_sparse_matrix, prob->num_variables, prob->objective_sparse_matrix_num_nonzeros);
-    rc |= write_all(f, prob->cones.start_idx, sizeof(int32_t), (size_t)prob->cones.num_cones);
-    rc |= write_all(f, prob->cones.v_dim, sizeof(int32_t), (size_t)prob->cones.num_cones);
-    rc |= write_all(f, prob->cones.type, sizeof(int32_t), (size_t)prob->cones.num_cones);
-    if (prob->cones.is_fixed)
-        rc |= write_all(f, prob->cones.is_fixed, sizeof(char), (size_t)prob->num_variables);
-    if (prob->primal_start)
-        rc |= write_all(f, prob->primal_start, sizeof(double), (size_t)prob->num_variables);
+    /* Affine cones, on the last rows of the matrix. */
+    rc |= write_all(f, prob->affine_cones.start_idx, sizeof(int32_t), (size_t)prob->affine_cones.num_cones);
+    rc |= write_all(f, prob->affine_cones.v_dim, sizeof(int32_t), (size_t)prob->affine_cones.num_cones);
+    rc |= write_all(f, prob->affine_cones.type, sizeof(int32_t), (size_t)prob->affine_cones.num_cones);
 
     if (fclose(f) != 0)
         rc = -1;
@@ -332,13 +323,13 @@ int main(int argc, char **argv)
             prob->num_constraints,
             prob->constraint_matrix_num_nonzeros,
             prob->objective_sparse_matrix_num_nonzeros,
-            prob->cones.num_cones,
+            prob->affine_cones.num_cones,
             orig->num_variables,
             orig->num_constraints,
             orig->num_quadratic_constraints,
             orig->objective_sparse_matrix_num_nonzeros,
             epigraph_done,
-            header[17]);
+            header[15]);
 
     if (transformed)
         qp_problem_free(prob);

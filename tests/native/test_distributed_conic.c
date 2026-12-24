@@ -18,6 +18,7 @@ limitations under the License.
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #ifdef PDHCG_COMPILE_DISTRIBUTED
 #include <mpi.h>
@@ -364,44 +365,68 @@ static qp_problem_t *make_local_affine_soc_problem(void)
         objective, NULL, NULL, NULL, &A, NULL, NULL, NULL, NULL, NULL, 0, NULL, &F, offset, 1, &cone);
 }
 
+/* min -x0 - x1 - x2 - x3 subject to x0^2 + x1^2 <= 1, x2 + x2^2 + 2 x3^2 <= 1, x2 <= 3 and x0 - x3 <= 5. One quadratic
+   row becomes a cone on the variables, the other one stays on the rows. */
 static qp_problem_t *make_qcqp_problem(void)
 {
-    static const int row_ptr[] = {0, 0};
-    static const int col_ind[] = {0};
-    static const double values[] = {0.0};
-    static const double objective[] = {-1.0};
-    static const double con_lb[] = {-INFINITY};
-    static const double con_ub[] = {1.0};
-    matrix_desc_t A = {0};
-    A.m = 1;
-    A.n = 1;
-    A.fmt = matrix_csr;
-    A.data.csr.nnz = 0;
-    A.data.csr.row_ptr = row_ptr;
-    A.data.csr.col_ind = col_ind;
-    A.data.csr.vals = values;
+    const double objective[] = {-1.0, -1.0, -1.0, -1.0};
+    const double values[] = {0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 1, 0, 0, -1};
+    const double con_ub[] = {1.0, 3.0, 1.0, 5.0};
+    const int qc_rows[] = {0, 2}, offsets[] = {0, 2, 4}, diagonal[] = {0, 1, 2, 3};
+    const double squares[] = {1.0, 1.0, 1.0, 2.0};
+    matrix_desc_t A = {.m = 4, .n = 4, .fmt = matrix_dense, .data.dense.A = values};
     qp_problem_t *problem = create_qp_problem(
-        objective, NULL, NULL, NULL, &A, con_lb, con_ub, NULL, NULL, NULL, 0, NULL, NULL, NULL, 0, NULL);
+        objective, NULL, NULL, NULL, &A, NULL, con_ub, NULL, NULL, NULL, 0, NULL, NULL, NULL, 0, NULL);
     if (!problem)
         return NULL;
-
-    problem->num_quadratic_constraints = 1;
-    problem->quadratic_constraint_row_indices = (int *)calloc(1, sizeof(int));
-    problem->quadratic_constraint_offsets = (int *)malloc(2 * sizeof(int));
-    problem->quadratic_constraint_rows = (int *)calloc(1, sizeof(int));
-    problem->quadratic_constraint_cols = (int *)calloc(1, sizeof(int));
-    problem->quadratic_constraint_values = (double *)malloc(sizeof(double));
-    if (!problem->quadratic_constraint_row_indices || !problem->quadratic_constraint_offsets ||
-        !problem->quadratic_constraint_rows || !problem->quadratic_constraint_cols ||
-        !problem->quadratic_constraint_values)
-    {
-        qp_problem_free(problem);
-        return NULL;
-    }
-    problem->quadratic_constraint_offsets[0] = 0;
-    problem->quadratic_constraint_offsets[1] = 1;
-    problem->quadratic_constraint_values[0] = 1.0;
+    problem->num_quadratic_constraints = 2;
+    problem->quadratic_constraint_row_indices = (int *)memcpy(malloc(sizeof(qc_rows)), qc_rows, sizeof(qc_rows));
+    problem->quadratic_constraint_offsets = (int *)memcpy(malloc(sizeof(offsets)), offsets, sizeof(offsets));
+    problem->quadratic_constraint_rows = (int *)memcpy(malloc(sizeof(diagonal)), diagonal, sizeof(diagonal));
+    problem->quadratic_constraint_cols = (int *)memcpy(malloc(sizeof(diagonal)), diagonal, sizeof(diagonal));
+    problem->quadratic_constraint_values = (double *)memcpy(malloc(sizeof(squares)), squares, sizeof(squares));
     return problem;
+}
+
+/* Before convergence too, the reduced cost is 0 for x0, which is free, the whole gradient on the cone (x1, x2, x3) and
+   its positive part for x4 >= 0. */
+static int check_reduced_costs(pdhg_parameters_t parameters, int rank, bool quadratic)
+{
+    enum
+    {
+        N = 5
+    };
+    const double c[N] = {-7.0, -3.0, -4.0, 1.0, 2.0}, a[2 * N] = {1, 0, 0, 1, 1, 0, 1, 2, 0, 1}, b[] = {6.0, 3.0};
+    const double lower[N] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY, 0.0};
+    double identity[N * N] = {0};
+    for (int i = 0; i < N; ++i)
+        identity[i * (N + 1)] = 1.0;
+    matrix_desc_t Q = {.m = N, .n = N, .fmt = matrix_dense, .data.dense.A = identity};
+    matrix_desc_t A = {.m = 2, .n = N, .fmt = matrix_dense, .data.dense.A = a};
+    cone_spec_t cone = {.type = CONE_STANDARD_SOC, .start_idx = 1, .v_dim = 1};
+    qp_problem_t *problem = NULL;
+    if (rank == 0)
+        problem = create_qp_problem(
+            c, quadratic ? &Q : NULL, NULL, NULL, &A, b, b, lower, NULL, NULL, 1, &cone, NULL, NULL, 0, NULL);
+    parameters.termination_criteria.iteration_limit = 5;
+    pdhcg_result_t *result = solve_qp_problem_distributed(&parameters, problem);
+    int failed = 0;
+    if (rank == 0)
+    {
+        failed = !result;
+        for (int i = 0; !failed && i < N; ++i)
+        {
+            const double *x = result->primal_solution, *y = result->dual_solution;
+            double gradient = c[i] + (quadratic ? x[i] : 0.0) - a[i] * y[0] - a[N + i] * y[1];
+            double expected = i == 0 ? 0.0 : (i == N - 1 ? fmax(gradient, 0.0) : gradient);
+            failed = fabs(result->reduced_cost[i] - expected) > 1e-12;
+        }
+        if (failed)
+            fprintf(stderr, "distributed reduced costs are wrong (quadratic objective: %d)\n", quadratic);
+        pdhcg_result_free(result);
+        qp_problem_free(problem);
+    }
+    return failed;
 }
 
 int main(int argc, char **argv)
@@ -642,8 +667,11 @@ int main(int argc, char **argv)
             qp_problem_free(problem);
         }
 
+        failed |= check_reduced_costs(parameters, rank, false);
+        failed |= check_reduced_costs(parameters, rank, true);
+
         parameters.termination_evaluation_frequency = 1;
-        parameters.termination_criteria.iteration_limit = 1;
+        parameters.termination_criteria.iteration_limit = 0; /* one step could reach the optimum */
         const norm_type_t fixed_section_norms[] = {NORM_TYPE_L_INF, NORM_TYPE_L2};
         for (int norm = 0; norm < 2; ++norm)
         {
@@ -653,7 +681,7 @@ int main(int argc, char **argv)
             if (rank == 0)
             {
                 if (!result || result->termination_reason != TERMINATION_REASON_ITERATION_LIMIT ||
-                    result->total_count != 1)
+                    result->total_count != 0)
                 {
                     fprintf(stderr,
                             "distributed large-step fixed-endpoint warm start was accepted with norm %d\n",
@@ -764,8 +792,13 @@ int main(int argc, char **argv)
         result = solve_qp_problem_distributed(&parameters, problem);
         if (rank == 0)
         {
-            if (!result || result->termination_reason != TERMINATION_REASON_OPTIMAL || result->num_variables != 1 ||
-                fabs(result->primal_solution[0] - 1.0) > 2e-4)
+            const double u = sqrt(5.0 / 6.0);
+            const double x[] = {sqrt(0.5), sqrt(0.5), u - 0.5, 0.5 * u}, y[] = {-sqrt(0.5), 0, -0.5 / u, 0};
+            double error = result && result->num_variables == 4 && result->num_constraints == 4 ? 0.0 : INFINITY;
+            for (int i = 0; i < 4 && error < INFINITY; ++i)
+                error =
+                    fmax(error, fmax(fabs(result->primal_solution[i] - x[i]), fabs(result->dual_solution[i] - y[i])));
+            if (!result || result->termination_reason != TERMINATION_REASON_OPTIMAL || error > 2e-4)
             {
                 fprintf(stderr, "distributed QCQP reformulation returned an incorrect solution\n");
                 failed = 1;

@@ -51,6 +51,52 @@ def test_model_variable_soc_columnar_input(solver_device) -> None:
     np.testing.assert_allclose(model.X, [3.0, 4.0, 5.0], atol=2e-4)
 
 
+@pytest.mark.parametrize("cone_type", [ConeType.SOC, ConeType.RSOC])
+def test_warm_start_keeps_cone_solution(solver_device, cone_type) -> None:
+    # min c'x over a cone block with x[0] = 1, started from its own solution.
+    model = Model(
+        objective_vector=np.array([0.0, 1.0, 1.0, 2.0]),
+        constraint_matrix=np.eye(1, 4), constraint_lower_bound=np.ones(1), constraint_upper_bound=np.ones(1),
+        variable_cones=ConeSpec(cone_type, np.array([0], dtype=np.int32), v_dims=2),
+    )
+    model.setParams(LogLevel=0, OptimalityTol=1e-6, FeasibilityTol=1e-6, TimeLimit=15.0)
+    model.optimize(device=solver_device)
+    assert model.Status == "OPTIMAL"
+    model.setWarmStart(primal=np.array(model.X), dual=np.array(model.Pi))
+    model.setParam("iteration_limit", 0)
+    model.optimize(device=solver_device)
+    assert model.Status == "OPTIMAL"
+
+
+@pytest.mark.parametrize("sense, sign", [("L", 1), ("G", -1)])
+def test_quadratic_constraint_from_file(solver_device, tmp_path, sense, sign) -> None:
+    # min -x - y subject to x + x^2 + 2 y^2 <= 1, or its negative with >=.
+    path = tmp_path / "ellipse.qps"
+    path.write_text(f"""NAME ELLIPSE
+ROWS
+ N OBJ
+ {sense} ROW
+COLUMNS
+ X OBJ -1 ROW {sign}
+ Y OBJ -1
+RHS
+ RHS ROW {sign}
+BOUNDS
+ FR BND X
+ FR BND Y
+QCMATRIX ROW
+ X X {sign}
+ Y Y {2 * sign}
+ENDATA
+""")
+    model = Model.read_file(str(path))
+    assert model.num_vars == 2
+    _quiet_model(model).optimize(device=solver_device)
+    assert model.Status == "OPTIMAL"
+    x = np.sqrt(5.0 / 6.0) - 0.5
+    np.testing.assert_allclose(model.X, [x, x / 2 + 0.25], atol=1e-4)
+
+
 def test_model_rejects_legacy_cone_dicts() -> None:
     with pytest.raises(TypeError, match="ConeSpec"):
         Model(

@@ -312,9 +312,8 @@ processed_qp_problem_t *preprocess_qp_problem(const qp_problem_t *source,
     processed->objective_lowrank_middle_dense = NULL;
     {
         const CsrComponent *D_csr = source->objective_lowrank_middle_matrix;
-        int D_nnz = source->objective_lowrank_middle_matrix_num_nonzeros;
         int k = source->num_rank_lowrank_obj;
-        if (D_csr && D_csr->row_ptr && D_nnz > 0 && k > 0)
+        if (D_csr && D_csr->row_ptr && k > 0)
         {
             bool diag_only = true;
             for (int r = 0; r < k && diag_only; ++r)

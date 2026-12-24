@@ -29,7 +29,7 @@ def configure(model):
     return model
 
 
-@pytest.mark.parametrize("mode", ["inner", "linearized"])
+@pytest.mark.parametrize("mode", ["inner", "split"])
 def test_sparse_constrained_qp(solver_device, mode):
     # Q is SPD and non-diagonal. Choose c using a known KKT point:
     # x* = 1, Ax* = 2, row multipliers = 1, Qx* + c = A^T y*.
@@ -63,6 +63,34 @@ def test_sparse_constrained_qp(solver_device, mode):
     assert model.RelGap <= 1e-7
 
 
+@pytest.mark.parametrize("n", [8, 24])
+def test_split_dominant_directions(solver_device, n):
+    # Q = 50 Z Z' + tridiag(-1, 4, -1). c comes from the KKT point: Qx* + c - A'y* - lam = 0.
+    t = np.arange(n)
+    z = np.column_stack([np.cos(0.3 * t), np.sin(0.7 * t) + 0.5])
+    tridiagonal = sp.diags([-np.ones(n - 1), 4 * np.ones(n), -np.ones(n - 1)], [-1, 0, 1]).toarray()
+    q = sp.csr_matrix(50.0 * z @ z.T + tridiagonal)
+    active = n // 4
+    inside = n - 2 * active
+    a = sp.csr_matrix(np.vstack([np.ones(n), np.r_[np.zeros(2 * active), (-1.0) ** np.arange(inside)]]))
+    expected_x = np.r_[np.zeros(active), np.ones(active), np.full(inside, 0.5)]
+    expected_y = np.array([0.5, -0.25])
+    bound_multiplier = np.r_[np.ones(active), -np.ones(active), np.zeros(inside)]
+    c = a.T @ expected_y + bound_multiplier - q @ expected_x
+    b = a @ expected_x
+    model = configure(Model(
+        objective_vector=c, objective_matrix=q, constraint_matrix=a,
+        constraint_lower_bound=b, constraint_upper_bound=b,
+        variable_lower_bound=np.zeros(n), variable_upper_bound=np.ones(n),
+    ))
+    model.setParams(non_diagonal_quadratic_mode="split")
+    model.optimize(device=solver_device)
+
+    assert model.Status == "OPTIMAL"
+    np.testing.assert_allclose(model.X, expected_x, rtol=0, atol=5e-5)
+    np.testing.assert_allclose(model.Pi, expected_y, rtol=0, atol=5e-5)
+
+
 def infeasible_lp():
     # Individually valid rows, jointly inconsistent: x >= 1 and x <= 0.
     return configure(Model(
@@ -78,6 +106,23 @@ def test_infeasible_lp(solver_device):
     assert model.Status == "PRIMAL_INFEASIBLE"
     assert model.DualRayObj > 0
     assert model.MaxDualRayInfeas / model.DualRayObj <= 1e-6
+
+
+def test_row_met_only_at_the_bounds(solver_device):
+    # The ray of such a row has objective 0 up to rounding error, which certifies nothing.
+    rng = np.random.default_rng(0)
+    for n in [1, 2, 3, 4, 5] * 2:
+        row, upper = rng.uniform(0.1, 3, n).round(1), rng.uniform(0.1, 5, n).round(2)
+        for gap, status in [(0.0, "OPTIMAL"), (1e-5, "PRIMAL_INFEASIBLE")]:
+            model = configure(Model(
+                objective_vector=rng.normal(size=n), constraint_matrix=row[None],
+                constraint_lower_bound=[(1 + gap) * (row @ upper)],
+                variable_lower_bound=np.zeros(n), variable_upper_bound=upper,
+            ))
+            model.optimize(device=solver_device)
+            assert model.Status == status
+            if gap == 0.0:
+                np.testing.assert_allclose(model.X, upper, rtol=0, atol=1e-5)
 
 
 @pytest.mark.parametrize("tolerance", [None, 1e-12], ids=["default", "strict"])
@@ -149,3 +194,51 @@ def test_unbounded_qp(solver_device):
     assert model.Status == "DUAL_INFEASIBLE"
     assert model.PrimalRayLinObj < 0
     assert model.MaxPrimalRayInfeas / -model.PrimalRayLinObj <= model.getParam("InfeasibleTol")
+
+
+@pytest.mark.parametrize("feasible", [True, False], ids=["feasible", "infeasible"])
+@pytest.mark.parametrize("place", ["bound", "row"])
+def test_certificate_with_large_bounds(solver_device, place, feasible):
+    # min t with t = x, x >= 2e10, or with t - x >= 2e10, 0 <= x <= 1. The infeasible version adds t <= 1e10.
+    size = 2e10
+    rows = place == "row"
+    model = configure(Model(
+        objective_vector=[0.0, 1.0], constraint_matrix=sp.csr_matrix([[-1.0, 1.0]]),
+        constraint_lower_bound=[size if rows else 0.0], constraint_upper_bound=[np.inf if rows else 0.0],
+        variable_lower_bound=[0.0 if rows else size, -np.inf],
+        variable_upper_bound=[1.0 if rows else np.inf, np.inf if feasible else size / 2],
+    ))
+    model.setParam("iteration_limit", 20000)
+    model.optimize(device=solver_device)
+    if feasible:
+        # A zero row bound makes the tolerance absolute, finer than a double at this size.
+        assert model.Status == "OPTIMAL" if rows else model.Status in ("OPTIMAL", "ITERATION_LIMIT")
+        assert model.ObjVal == pytest.approx(size, rel=1e-6)
+    else:
+        assert model.Status == "PRIMAL_INFEASIBLE"
+
+
+@pytest.mark.parametrize("bounded", [True, False], ids=["bounded", "unbounded"])
+def test_lp_certificate_with_large_costs(solver_device, bounded):
+    # min -2e10 x over 0 <= x <= 1, or over x >= 0.
+    model = configure(Model(
+        objective_vector=[-2e10], constraint_matrix=sp.csr_matrix([[1.0]]),
+        constraint_lower_bound=[0.0], constraint_upper_bound=[1.0 if bounded else np.inf],
+    ))
+    model.setParam("iteration_limit", 20000)
+    model.optimize(device=solver_device)
+    assert model.Status == ("OPTIMAL" if bounded else "DUAL_INFEASIBLE")
+    if bounded:
+        assert model.ObjVal == pytest.approx(-2e10, rel=1e-6)
+
+
+def test_qp_certificate_with_large_costs(solver_device):
+    # min x^2 + 0.5 x y + y^2 - 2e10 x, with (x, y) = 2e10 (8, -2) / 15.
+    model = configure(Model(
+        objective_vector=[-2e10, 0.0], objective_matrix=sp.csr_matrix([[2.0, 0.5], [0.5, 2.0]]),
+        constraint_matrix=sp.csr_matrix([[1.0, 1.0]]),
+    ))
+    model.setParam("iteration_limit", 20000)
+    model.optimize(device=solver_device)
+    assert model.Status == "OPTIMAL"
+    np.testing.assert_allclose(model.X, np.array([8.0, -2.0]) * 2e10 / 15, rtol=1e-6)

@@ -54,4 +54,15 @@ limitations under the License.
         }                                                                                                              \
     } while (0)
 
+#define CUSOLVER_CHECK(call)                                                                                           \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        cusolverStatus_t status = call;                                                                                \
+        if (status != CUSOLVER_STATUS_SUCCESS)                                                                         \
+        {                                                                                                              \
+            fprintf(stderr, "cuSOLVER Error at %s:%d: status %d\n", __FILE__, __LINE__, (int)status);                  \
+            exit(EXIT_FAILURE);                                                                                        \
+        }                                                                                                              \
+    } while (0)
+
 #define THREADS_PER_BLOCK 256

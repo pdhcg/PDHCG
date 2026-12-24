@@ -42,14 +42,14 @@ typedef enum {
 ```c
 typedef enum {
   NON_DIAGONAL_QUADRATIC_INNER = 0,
-  NON_DIAGONAL_QUADRATIC_LINEARIZED = 1
+  NON_DIAGONAL_QUADRATIC_SPLIT = 1
 } non_diagonal_quadratic_mode_t;
 ```
 
-`NON_DIAGONAL_QUADRATIC_LINEARIZED` replaces the non-diagonal quadratic
-proximal inner solve with one gradient evaluation and one box/cone projection.
-This parameter only affects non-diagonal Q; diagonal Q uses automatic mode
-selection. The default is `NON_DIAGONAL_QUADRATIC_LINEARIZED`.
+`NON_DIAGONAL_QUADRATIC_SPLIT`, the default, needs no inner loop (see
+[Algorithm](../algorithm.md#split-update)). `NON_DIAGONAL_QUADRATIC_INNER` solves
+the proximal step with an inner loop. This parameter only affects non-diagonal Q;
+diagonal Q uses automatic mode selection.
 
 ## Matrix Format
 
@@ -241,6 +241,10 @@ to row `quadratic_constraint_row_indices[i]`. `quadratic_constraint_offsets`
 has `num_quadratic_constraints + 1` entries and starts at zero. The parser
 orders each constraint's entries by row.
 
+A quadratic constraint must have a diagonal matrix, with nonnegative entries in a
+`<=` row or nonpositive entries in a `>=` row. The solver turns it into a
+second-order cone; the dual value of its row is the multiplier of the constraint.
+
 ## Restart Parameters
 
 ```c
@@ -340,6 +344,7 @@ typedef struct {
   bool feasibility_polishing;
   norm_type_t optimality_norm;
   non_diagonal_quadratic_mode_t non_diagonal_quadratic_mode;
+  bool exact_dual_block;
   inner_solver_parameters_t inner_solver_parameters;
   bool presolve;
   bool diag_jacobi_precond;

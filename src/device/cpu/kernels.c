@@ -19,22 +19,6 @@ limitations under the License.
 #include <math.h>
 #include <stddef.h>
 
-void pdhcg_device_compute_and_rescale_reduced_cost(double *reduced_cost,
-                                                   const double *objective,
-                                                   const double *dual_product,
-                                                   const double *variable_rescaling,
-                                                   const double objective_vector_rescaling,
-                                                   const double constraint_bound_rescaling,
-                                                   int n_vars)
-{
-    (void)constraint_bound_rescaling;
-#pragma omp parallel for schedule(static) if (n_vars >= 1024)
-    for (int i = 0; i < n_vars; ++i)
-    {
-        reduced_cost[i] = (objective[i] - dual_product[i]) * variable_rescaling[i] / objective_vector_rescaling;
-    }
-}
-
 void pdhcg_device_element_wise_mul(const double *__restrict__ A,
                                    const double *__restrict__ B,
                                    double *__restrict__ C,
@@ -363,52 +347,6 @@ void pdhcg_device_compute_delta_solution(const double *initial_primal,
             int idx = i - n_vars;
             delta_dual[idx] = pdhg_dual[idx] - initial_dual[idx];
         }
-    }
-}
-
-void pdhcg_device_primal_gradient_descent(const double *dual_product,
-                                          const double *current_primal_solution,
-                                          double *reflected_primal,
-                                          const double *objective_vector,
-                                          const double *objective_product,
-                                          const double *var_lb,
-                                          const double *var_ub,
-                                          const double stepsize,
-                                          const int n_vars)
-{
-#pragma omp parallel for schedule(static) if (n_vars >= 1024)
-    for (int i = 0; i < n_vars; ++i)
-    {
-        double current_grad = objective_product[i] + objective_vector[i] - dual_product[i];
-        double current_primal_sol = current_primal_solution[i];
-        double next_primal_sol = current_primal_sol - stepsize * current_grad;
-        next_primal_sol = fmax(var_lb[i], fmin(next_primal_sol, var_ub[i]));
-        reflected_primal[i] = 2.0 * next_primal_sol - current_primal_sol;
-    }
-}
-
-void pdhcg_device_primal_gradient_descent_kernel_major(const double *dual_product,
-                                                       const double *current_primal_solution,
-                                                       double *reflected_primal,
-                                                       const unsigned char *coordinate_type,
-                                                       double *pdhg_primal_solution,
-                                                       const double *objective_vector,
-                                                       const double *objective_product,
-                                                       const double *var_lb,
-                                                       const double *var_ub,
-                                                       const double stepsize,
-                                                       const int n_vars)
-{
-#pragma omp parallel for schedule(static) if (n_vars >= 1024)
-    for (int i = 0; i < n_vars; ++i)
-    {
-        double current_grad = objective_product[i] + objective_vector[i] - dual_product[i];
-        double current_primal_sol = current_primal_solution[i];
-        double next_primal_sol = current_primal_sol - stepsize * current_grad;
-        next_primal_sol = fmax(var_lb[i], fmin(next_primal_sol, var_ub[i]));
-        pdhg_primal_solution[i] = next_primal_sol;
-        if (!coordinate_type || coordinate_type[i] == 0)
-            reflected_primal[i] = 2.0 * next_primal_sol - current_primal_sol;
     }
 }
 
@@ -970,6 +908,7 @@ void pdhcg_device_compute_and_rescale_reduced_cost_qp(double *__restrict__ reduc
                                                       const double constraint_bound_rescaling,
                                                       const double *__restrict__ variable_lower_bound,
                                                       const double *__restrict__ variable_upper_bound,
+                                                      const unsigned char *coordinate_type,
                                                       int n_vars)
 {
     (void)constraint_bound_rescaling;
@@ -984,11 +923,13 @@ void pdhcg_device_compute_and_rescale_reduced_cost_qp(double *__restrict__ reduc
 
         double rc = (grad_i - dual_product[i]) * variable_rescaling[i] / objective_vector_rescaling;
 
-        if (!isfinite(variable_lower_bound[i]))
+        /* On a cone it is the multiplier of the cone, whatever its sign. */
+        bool box = !coordinate_type || coordinate_type[i] == 0;
+        if (box && !isfinite(variable_lower_bound[i]))
         {
             rc = fmin(rc, 0.0);
         }
-        if (!isfinite(variable_upper_bound[i]))
+        if (box && !isfinite(variable_upper_bound[i]))
         {
             rc = fmax(rc, 0.0);
         }

@@ -14,24 +14,24 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-#include "device_linearized.h"
+#include "device_fused.h"
 
-linearized_context_t *pdhcg_device_linearized_create(const pdhg_solver_state_t *state)
+fused_context_t *pdhcg_device_fused_create(const pdhg_solver_state_t *state)
 {
     (void)state;
     return NULL;
 }
 
-void pdhcg_device_linearized_execute(pdhg_solver_state_t *state,
-                                     const pdhg_parameters_t *params,
-                                     int iterations)
+void pdhcg_device_fused_execute(pdhg_solver_state_t *state,
+                                const pdhg_parameters_t *params,
+                                int iterations)
 {
     (void)state;
     (void)params;
     (void)iterations;
 }
 
-void pdhcg_device_linearized_destroy(linearized_context_t *context)
+void pdhcg_device_fused_destroy(fused_context_t *context)
 {
     (void)context;
 }

@@ -649,7 +649,6 @@ static int build_quadratic_constraints(qp_problem_t *prob, const MpsParserState 
 static bool standalone_section_from_name(const char *name, MpsSection *section)
 {
     static const char *const unsupported_sections[] = {
-        "QSECTION",
         "CSECTION",
         "INDICATORS",
         "DELAYEDROWS",
@@ -676,6 +675,7 @@ static bool standalone_section_from_name(const char *name, MpsSection *section)
         {"SOS", SEC_SOS},
         {"SETS", SEC_SOS},
         {"QUADOBJ", SEC_QUADOBJ},
+        {"QSECTION", SEC_QUADOBJ},
         {"QMATRIX", SEC_QMATRIX},
         {"ENDATA", SEC_ENDATA},
     };
@@ -780,7 +780,10 @@ static qp_problem_t *read_mps_with_mode(const char *filename, MpsReadMode mode, 
             bool inline_objsense =
                 n_tokens == 2 && (strcmp(tokens[0], "OBJSENSE") == 0 || strcmp(tokens[0], "OBJSENS") == 0);
             MpsSection next_section = SEC_NONE;
-            bool standalone_section = n_tokens == 1 && standalone_section_from_name(tokens[0], &next_section);
+            /* An unsupported header may carry more words. Headers start in column 1. */
+            bool standalone_section = (n_tokens == 1 || tokens[0] == line) &&
+                standalone_section_from_name(tokens[0], &next_section) &&
+                (n_tokens == 1 || next_section == SEC_UNSUPPORTED);
             if (standalone_section || inline_objsense)
             {
                 if (inline_objsense)
@@ -808,13 +811,15 @@ static qp_problem_t *read_mps_with_mode(const char *filename, MpsReadMode mode, 
                 continue;
             }
 
-            if (strcmp(tokens[0], "QCMATRIX") == 0 && (n_tokens == 2 || (mode == MPS_FIXED && n_tokens > 2)))
+            bool objective_section = strcmp(tokens[0], "QSECTION") == 0;
+            if ((objective_section || strcmp(tokens[0], "QCMATRIX") == 0) &&
+                (n_tokens == 2 || (mode == MPS_FIXED && n_tokens > 2)))
             {
                 const char *row_name = tokens[1];
                 if (mode == MPS_FIXED)
                 {
                     /* A fixed-format row name may contain spaces: take the rest of the line. */
-                    char *name = strstr(field_buffer, "QCMATRIX") + strlen("QCMATRIX");
+                    char *name = strstr(field_buffer, tokens[0]) + strlen(tokens[0]);
                     while (*name == ' ' || *name == '\t')
                         name++;
                     name[strcspn(name, "\r\n")] = '\0';
@@ -828,8 +833,13 @@ static qp_problem_t *read_mps_with_mode(const char *filename, MpsReadMode mode, 
                         state.error_flag = 1;
                     rows_finalized = true;
                 }
-                current_section = SEC_QCMATRIX;
-                if (open_qcmatrix_row(&state, row_name) != 0)
+                current_section = objective_section ? SEC_QUADOBJ : SEC_QCMATRIX;
+                if (objective_section && !is_objective_row(&state, row_name))
+                {
+                    mps_log(log, "ERROR: QSECTION is supported for the objective only, not for '%s'.\n", row_name);
+                    state.error_flag = 1;
+                }
+                else if (!objective_section && open_qcmatrix_row(&state, row_name) != 0)
                     state.error_flag = 1;
                 continue;
             }

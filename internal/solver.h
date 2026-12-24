@@ -17,8 +17,10 @@ limitations under the License.
 
 #pragma once
 
+#include "ball_placement.h"
 #include "pdhcg_types.h"
 #include "presolve_wrapper.h"
+#include <stdbool.h>
 
 #ifdef __cplusplus
 extern "C"
@@ -32,7 +34,21 @@ extern "C"
         PDHCG_POSTSOLVE_PRIMAL_ONLY, /* primal is in original space; dual fields are zero */
     } pdhcg_postsolve_status_t;
 
+    /* The problem that is solved in place of the given one: quadratic rows are cones, and balls lie on the variables. */
+    typedef struct
+    {
+        const qp_problem_t *given;
+        qp_problem_t *conic;         /* NULL without quadratic rows */
+        ball_placement_t *placement; /* NULL without balls */
+        const qp_problem_t *problem;
+    } reformulation_t;
+
     pdhcg_result_t *optimize(const pdhg_parameters_t *params, const qp_problem_t *original_problem);
+
+    /* Returns false if a quadratic row is not supported. */
+    bool pdhcg_reformulate(const qp_problem_t *given, const pdhg_parameters_t *params, reformulation_t *reformulation);
+    void pdhcg_restore_result(pdhcg_result_t *result, const reformulation_t *reformulation);
+    void pdhcg_reformulation_free(reformulation_t *reformulation);
 
     int pdhcg_validate_fixed_cone_sections(const qp_problem_t *problem);
 
@@ -40,6 +56,16 @@ extern "C"
     pdhcg_postsolve_status_t pdhcg_postsolve_detailed(const pdhcg_presolve_info_t *info,
                                                       pdhcg_result_t *result,
                                                       const qp_problem_t *original_problem);
+
+    /* The original problem from a recovered point, with what is left of the limits. */
+    void pdhcg_resume_problem(const pdhcg_result_t *recovered,
+                              const qp_problem_t *original,
+                              const pdhg_parameters_t *params,
+                              qp_problem_t *resumed,
+                              pdhg_parameters_t *remaining);
+
+    /* The later result with the effort of both; frees the earlier one. */
+    pdhcg_result_t *pdhcg_join_results(pdhcg_result_t *recovered, pdhcg_result_t *resumed);
 
 #ifdef __cplusplus
 }

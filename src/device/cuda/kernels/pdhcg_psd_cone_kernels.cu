@@ -26,16 +26,6 @@ limitations under the License.
 #include <stdlib.h>
 
 #define PDHCG_PSD_BATCHED_MAX_ORDER 32
-#define CUSOLVER_CHECK(call)                                                                                           \
-    do                                                                                                                 \
-    {                                                                                                                  \
-        cusolverStatus_t status = call;                                                                                \
-        if (status != CUSOLVER_STATUS_SUCCESS)                                                                         \
-        {                                                                                                              \
-            fprintf(stderr, "cuSOLVER Error at %s:%d: status %d\n", __FILE__, __LINE__, (int)status);                  \
-            exit(EXIT_FAILURE);                                                                                        \
-        }                                                                                                              \
-    } while (0)
 
 typedef struct
 {

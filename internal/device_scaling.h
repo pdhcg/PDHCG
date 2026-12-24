@@ -26,6 +26,8 @@ extern "C"
                                       const qp_problem_t *device_problem,
                                       pdhg_solver_state_t *state);
     void pdhcg_device_initialize_finite_bounds(pdhg_solver_state_t *state);
+    /* Squared norm of the scaled fixed cone entries, which count like the bounds of the rows. */
+    double fixed_cone_entries_norm2(const qp_problem_t *device_problem, const pdhg_solver_state_t *state);
 #ifdef __cplusplus
 }
 #endif

@@ -79,8 +79,7 @@ include(CMakeDependentOption)
 
 option(PDHCG_BUILD_STATIC_LIB "Build the PDHCG static library" ON)
 option(PDHCG_BUILD_SHARED_LIB "Build the PDHCG shared library" ON)
-option(PDHCG_COMPILE_PREFOS "Download and use PreFOS for presolving" OFF)
-option(PDHCG_PREFOS_ENABLE_CUDA "Enable the PreFOS CUDA propagation backend" ON)
+option(PDHCG_COMPILE_SPRUCE "Download and use Spruce for presolving" OFF)
 option(PDHCG_COMPILE_DISTRIBUTED "Enable distributed computing with MPI" OFF)
 option(PDHCG_ABSOLUTE_ONLY_TERMINATION
        "Use absolute residuals and objective gap for optimal termination"
@@ -100,13 +99,8 @@ cmake_dependent_option(PDHCG_BUILD_TESTS "Build the PDHCG test suite" OFF
 # FIND DEPENDENCIES
 # -----------------------------------------------------------------------------
 # C++ is only needed by bindings or optional external/distributed dependencies.
-if(PDHCG_BUILD_PYTHON OR PDHCG_COMPILE_PREFOS OR PDHCG_COMPILE_DISTRIBUTED)
+if(PDHCG_BUILD_PYTHON OR PDHCG_COMPILE_DISTRIBUTED)
     enable_language(CXX)
-endif()
-if("CPU" IN_LIST PDHCG_DEVICES)
-    if(PDHCG_COMPILE_PREFOS AND PDHCG_PREFOS_ENABLE_CUDA)
-        message(FATAL_ERROR "Builds including CPU require PDHCG_PREFOS_ENABLE_CUDA=OFF when PreFOS is enabled")
-    endif()
 endif()
 if(PDHCG_COMPILE_DISTRIBUTED)
     if(NOT "CUDA" IN_LIST PDHCG_DEVICES)
@@ -131,51 +125,47 @@ endif()
 include(FetchContent)
 
 # -----------------------------------------------------------------------------
-# PreFOS Presolver Integration
+# Spruce Presolver Integration
 # -----------------------------------------------------------------------------
-if(PDHCG_COMPILE_PREFOS)
-    set(PREFOS_VERSION_TAG "v0.1.0" CACHE STRING "PreFOS git tag/branch to use")
+if(PDHCG_COMPILE_SPRUCE)
+    set(SPRUCE_VERSION_TAG "v0.1.1" CACHE STRING "Spruce git tag/branch to use")
 
     FetchContent_Declare(
-      prefos
-      GIT_REPOSITORY https://github.com/HongpeiLi/PreFOS.git
-      GIT_TAG        ${PREFOS_VERSION_TAG}
+      spruce
+      GIT_REPOSITORY https://github.com/HongpeiLi/spruce.git
+      GIT_TAG        ${SPRUCE_VERSION_TAG}
     )
 
-    # Embed PreFOS statically so installed PDHCG binaries have no additional
+    # Embed Spruce statically so installed PDHCG binaries have no additional
     # presolver runtime dependency. The source override
-    # FETCHCONTENT_SOURCE_DIR_PREFOS remains available for local development.
+    # FETCHCONTENT_SOURCE_DIR_SPRUCE remains available for local development.
     set(_PDHCG_BUILD_SHARED_LIBS_WAS_DEFINED FALSE)
     if(DEFINED BUILD_SHARED_LIBS)
         set(_PDHCG_BUILD_SHARED_LIBS_WAS_DEFINED TRUE)
         set(_PDHCG_SAVED_BUILD_SHARED_LIBS "${BUILD_SHARED_LIBS}")
     endif()
     set(BUILD_SHARED_LIBS OFF)
-    set(PREFOS_BUILD_TESTING OFF)
-    set(PREFOS_ENABLE_CUDA ${PDHCG_PREFOS_ENABLE_CUDA})
-    FetchContent_MakeAvailable(prefos)
+    set(SPRUCE_BUILD_TESTING OFF)
+    FetchContent_MakeAvailable(spruce)
     if(_PDHCG_BUILD_SHARED_LIBS_WAS_DEFINED)
         set(BUILD_SHARED_LIBS "${_PDHCG_SAVED_BUILD_SHARED_LIBS}")
     else()
         unset(BUILD_SHARED_LIBS)
     endif()
 
-    if(TARGET PreFOS::PreFOS)
-        message(STATUS "PreFOS ${PREFOS_VERSION_TAG} configured successfully")
+    if(TARGET Spruce::spruce)
+        message(STATUS "Spruce ${SPRUCE_VERSION_TAG} configured successfully")
     else()
-        message(FATAL_ERROR "PreFOS target was not created")
+        message(FATAL_ERROR "Spruce target was not created")
     endif()
 else()
-    message(STATUS "PreFOS integration disabled (PDHCG_COMPILE_PREFOS=OFF).")
+    message(STATUS "Spruce integration disabled (PDHCG_COMPILE_SPRUCE=OFF).")
 endif()
 
 # Optional definitions shared by the selected backends.
 set(PDHCG_OPTIONAL_DEFINES "")
-if(PDHCG_COMPILE_PREFOS)
-    list(APPEND PDHCG_OPTIONAL_DEFINES PREFOS_AVAILABLE)
-    if(PDHCG_PREFOS_ENABLE_CUDA)
-        list(APPEND PDHCG_OPTIONAL_DEFINES PDHCG_PREFOS_CUDA_ENABLED)
-    endif()
+if(PDHCG_COMPILE_SPRUCE)
+    list(APPEND PDHCG_OPTIONAL_DEFINES PDHCG_WITH_SPRUCE)
 endif()
 if(PDHCG_ABSOLUTE_ONLY_TERMINATION)
     list(APPEND PDHCG_OPTIONAL_DEFINES PDHCG_ABSOLUTE_ONLY_TERMINATION)

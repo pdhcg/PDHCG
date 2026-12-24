@@ -64,18 +64,6 @@ extern "C"
                                                                int num_variables);
 
     // ======================================================================
-    // Advanced Metrics & Reduced Costs
-    // ======================================================================
-
-    __global__ void compute_and_rescale_reduced_cost_kernel(double *reduced_cost,
-                                                            const double *objective,
-                                                            const double *dual_product,
-                                                            const double *variable_rescaling,
-                                                            const double objective_vector_rescaling,
-                                                            const double constraint_bound_rescaling,
-                                                            int n_vars);
-
-    // ======================================================================
     // Primal Updates
     // ======================================================================
 
@@ -200,28 +188,6 @@ extern "C"
     // ======================================================================
     // Primal Inner Solver (Gradient Descent & Barzilai-Borwein)
     // ======================================================================
-
-    __global__ void primal_gradient_descent_kernel(const double *dual_product,
-                                                   const double *current_primal_solution,
-                                                   double *reflected_primal,
-                                                   const double *objective_vector,
-                                                   const double *objective_product,
-                                                   const double *var_lb,
-                                                   const double *var_ub,
-                                                   const double stepsize,
-                                                   const int n_vars);
-
-    __global__ void primal_gradient_descent_kernel_major(const double *dual_product,
-                                                         const double *current_primal_solution,
-                                                         double *reflected_primal,
-                                                         const unsigned char *coordinate_type,
-                                                         double *pdhg_primal_solution,
-                                                         const double *objective_vector,
-                                                         const double *objective_product,
-                                                         const double *var_lb,
-                                                         const double *var_ub,
-                                                         const double stepsize,
-                                                         const int n_vars);
 
     __global__ void compute_bb_alpha_safeguard_kernel(const double *d_norm_gtg, const double *d_tmp, double *d_alpha);
 
@@ -407,6 +373,7 @@ extern "C"
                                                                const double constraint_bound_rescaling,
                                                                const double *__restrict__ variable_lower_bound,
                                                                const double *__restrict__ variable_upper_bound,
+                                                               const unsigned char *coordinate_type,
                                                                int n_vars);
 
 #ifdef __cplusplus

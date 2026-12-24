@@ -62,8 +62,6 @@ pip install . '-Ccmake.define.PDHCG_DEVICES=CPU;CUDA'
 Use `-DPDHCG_DEFAULT_DEVICE=CPU` (or
 `-Ccmake.define.PDHCG_DEFAULT_DEVICE=CPU` with pip) to override the default.
 Builds containing CUDA require its runtime libraries even for CPU solves.
-When enabling PreFOS in a build containing CPU, also set
-`-DPDHCG_PREFOS_ENABLE_CUDA=OFF`.
 
 ## CPU threads
 

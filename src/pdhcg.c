@@ -105,7 +105,7 @@ int pdhcg_validate_parameters(const pdhg_parameters_t *params, char *error_messa
     if (params->optimality_norm != NORM_TYPE_L2 && params->optimality_norm != NORM_TYPE_L_INF)
         return parameter_error(error_message, error_message_size, "optimality_norm is invalid");
     if (params->non_diagonal_quadratic_mode != NON_DIAGONAL_QUADRATIC_INNER &&
-        params->non_diagonal_quadratic_mode != NON_DIAGONAL_QUADRATIC_LINEARIZED)
+        params->non_diagonal_quadratic_mode != NON_DIAGONAL_QUADRATIC_SPLIT)
         return parameter_error(error_message, error_message_size, "non_diagonal_quadratic_mode is invalid");
     if (inner->iteration_limit <= 0)
         return parameter_error(error_message, error_message_size, "inner_iter_limit must be positive");

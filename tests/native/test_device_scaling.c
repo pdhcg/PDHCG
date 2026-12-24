@@ -292,8 +292,7 @@ static void compare_scaling(const qp_problem_t *problem, const pdhg_parameters_t
         for (int row = 0; row < n; ++row)
             for (int j = q->row_ptr[row]; j < q->row_ptr[row + 1]; ++j)
                 diagonal[row] = (double)((long double)q->val[j] / reference->variable_rescaling[row] /
-                                         reference->variable_rescaling[q->col_ind[j]] * multiplier) +
-                    1e-12;
+                                         reference->variable_rescaling[q->col_ind[j]] * multiplier);
         check_array("diagonal Q", actual->quadratic_objective_term->diagonal_objective_matrix, diagonal, n, 1);
         if (actual->quadratic_objective_term->objective_sparse_matrix)
         {
@@ -605,7 +604,7 @@ static void test_unconstrained_quadratic(void)
         create_qp_problem(c, &Q, NULL, NULL, &A, NULL, NULL, NULL, NULL, NULL, 0, NULL, NULL, NULL, 0, NULL);
     snprintf(case_name, sizeof(case_name), "unconstrained quadratic with zero-row A");
     pdhg_parameters_t params = scaling_parameters(9);
-    params.non_diagonal_quadratic_mode = NON_DIAGONAL_QUADRATIC_LINEARIZED;
+    params.non_diagonal_quadratic_mode = NON_DIAGONAL_QUADRATIC_SPLIT;
     compare_scaling(problem, &params);
     qp_problem_free(problem);
 }
@@ -690,7 +689,7 @@ static void test_initialization(int kind)
         abort();
     ++cases;
     pdhg_parameters_t params = scaling_parameters(9);
-    params.non_diagonal_quadratic_mode = NON_DIAGONAL_QUADRATIC_LINEARIZED;
+    params.non_diagonal_quadratic_mode = NON_DIAGONAL_QUADRATIC_SPLIT;
     pdhg_solver_state_t *reference = create_cpu_reference(&params, problem);
     const int n = problem->num_variables;
     const int m = problem->num_constraints;
@@ -824,7 +823,7 @@ static void test_deferred_quadratic(void)
     qp_problem_free(qp);
 }
 
-static void test_diagonal_regularization(void)
+static void test_tiny_diagonal(void)
 {
     qp_problem_t *problem = make_quadratic_problem(1);
     if (!problem)
@@ -839,7 +838,7 @@ static void test_diagonal_regularization(void)
     const int methods[] = {0, 2, 9};
     for (int method = 0; method < 3; ++method)
     {
-        snprintf(case_name, sizeof(case_name), "diagonal regularization after scaling method=%d", methods[method]);
+        snprintf(case_name, sizeof(case_name), "tiny diagonal after scaling method=%d", methods[method]);
         ++cases;
         pdhg_parameters_t params = scaling_parameters(methods[method]);
         params.sv_max_iter = 2;
@@ -854,8 +853,8 @@ static void test_diagonal_regularization(void)
         {
             double expected = q->row_ptr[row] == q->row_ptr[row + 1]
                 ? 0.0
-                : (double)((long double)q->val[q->row_ptr[row]] / factors[row] / factors[row] * multiplier) + 1e-12;
-            /* The usual absolute tolerance would hide the entire regularizer. */
+                : (double)((long double)q->val[q->row_ptr[row]] / factors[row] / factors[row] * multiplier);
+            /* The usual absolute tolerance would hide entries this small. */
             if (!isfinite(diagonal[row]) || !isfinite(expected) ||
                 fabs(diagonal[row] - expected) > 2e-13 * fabs(expected))
             {
@@ -1045,14 +1044,13 @@ int main(void)
             ++middle->row_ptr[problem->num_rank_lowrank_obj];
             ++problem->objective_lowrank_middle_matrix_num_nonzeros;
         }
-        for (int linearized = 0; linearized <= 1; ++linearized)
+        for (int split = 0; split <= 1; ++split)
         {
             for (int method = 0; method <= 9; ++method)
             {
-                snprintf(case_name, sizeof(case_name), "Q=%d linearized=%d method=%d", kind, linearized, method);
+                snprintf(case_name, sizeof(case_name), "Q=%d split=%d method=%d", kind, split, method);
                 pdhg_parameters_t params = scaling_parameters(method);
-                params.non_diagonal_quadratic_mode =
-                    linearized ? NON_DIAGONAL_QUADRATIC_LINEARIZED : NON_DIAGONAL_QUADRATIC_INNER;
+                params.non_diagonal_quadratic_mode = split ? NON_DIAGONAL_QUADRATIC_SPLIT : NON_DIAGONAL_QUADRATIC_INNER;
                 compare_scaling(problem, &params);
             }
         }
@@ -1089,7 +1087,7 @@ int main(void)
     test_initialization(6);
     test_initialization(-1);
     test_deferred_quadratic();
-    test_diagonal_regularization();
+    test_tiny_diagonal();
     test_preparation_ownership();
     printf("%s device scaling: %d cases, %d failures\n", pdhcg_device_name(), cases, failures);
     return failures ? 1 : 0;

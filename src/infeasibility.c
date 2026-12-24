@@ -28,6 +28,13 @@ limitations under the License.
    cone violation means a projection failed outright (GitHub issue #20). */
 #define CONE_CHECK_TOLERANCE 1e-6
 
+/* residual / objective carries units: once bounds or costs exceed 1 / tolerance, it accepts any ray. A ray must also
+   satisfy its own constraints to this accuracy, relative to its size. */
+#define RAY_ACCURACY 1e-6
+
+/* The objective of a ray is rounding error unless it exceeds this share of the sum of the magnitudes of its terms. */
+#define RAY_OBJECTIVE_MARGIN 1e-8
+
 static bool has_affine_cones(const pdhg_solver_state_t *state)
 {
     /* Include the global count so all MPI ranks take the same collective path. */
@@ -116,6 +123,20 @@ static void normalize_candidate(pdhg_solver_state_t *state, double *vector, int 
         double scale = 1.0 / norm;
         DEVICE_CHECK(pdhcg_device_scal(state->blas_handle, length, &scale, vector, 1));
     }
+}
+
+/* 0 instead of the sum of the terms when that is only rounding error. */
+static double without_rounding_error(double sum, double magnitude)
+{
+    return fabs(sum) > RAY_OBJECTIVE_MARGIN * magnitude ? sum : 0.0;
+}
+
+static double global_magnitude(pdhg_solver_state_t *state, const double *terms, int length, pdhcg_comm_scope_t scope)
+{
+    double sum = 0.0;
+    DEVICE_CHECK(pdhcg_device_asum(state->blas_handle, length, terms, 1, &sum));
+    pdhcg_all_reduce_scalar(state->grid_context, &sum, PDHCG_OP_SUM, scope, false);
+    return sum;
 }
 
 static bool certificate_meets_tolerance(double residual, double objective, double tolerance)
@@ -274,9 +295,12 @@ static void evaluate_candidates(pdhg_solver_state_t *state, double tolerance)
     bool conic_rows = has_affine_cones(state);
 
     /* Cone root solves have finite absolute accuracy. Normalize homogeneous
-       candidates before projection, not just their final reported statistics. */
+       candidates before projection, not just their final reported statistics.
+       Next to nothing left of one afterwards is the error of the projection. */
+    double negligible_size = 0.0;
     if (state->has_variable_cones || conic_rows)
     {
+        negligible_size = RAY_ACCURACY;
         normalize_candidate(state, state->delta_primal_solution, state->num_variables, PDHCG_SCOPE_ROW);
         normalize_candidate(state, state->delta_dual_solution, state->num_constraints, PDHCG_SCOPE_COL);
     }
@@ -337,7 +361,16 @@ static void evaluate_candidates(pdhg_solver_state_t *state, double tolerance)
 
     pdhcg_all_reduce_scalar(
         state->grid_context, &state->primal_ray_linear_objective, PDHCG_OP_SUM, PDHCG_SCOPE_ROW, false);
-    state->primal_ray_linear_objective /= (state->constraint_bound_rescaling * state->objective_vector_rescaling);
+    pdhcg_device_element_wise_mul(state->objective_vector,
+                                  state->delta_primal_solution,
+                                  state->infeasibility_dual_workspace,
+                                  state->num_variables);
+    double primal_magnitude =
+        global_magnitude(state, state->infeasibility_dual_workspace, state->num_variables, PDHCG_SCOPE_ROW);
+    state->primal_ray_linear_objective = without_rounding_error(state->primal_ray_linear_objective, primal_magnitude) /
+        (state->constraint_bound_rescaling * state->objective_vector_rescaling);
+    if (primal_ray_inf_norm <= negligible_size)
+        state->primal_ray_linear_objective = 0.0;
 
     pdhcg_device_dual_solution_dual_objective_contribution(state->constraint_lower_bound_finite_val,
                                                            state->constraint_upper_bound_finite_val,
@@ -358,8 +391,10 @@ static void evaluate_candidates(pdhg_solver_state_t *state, double tolerance)
 
     pdhcg_all_reduce_scalar(state->grid_context, &sum_dual_slack, PDHCG_OP_SUM, PDHCG_SCOPE_ROW, false);
 
-    state->dual_ray_objective =
-        (sum_primal_slack + sum_dual_slack) / (state->constraint_bound_rescaling * state->objective_vector_rescaling);
+    double dual_magnitude = global_magnitude(state, state->primal_slack, state->num_constraints, PDHCG_SCOPE_COL) +
+        global_magnitude(state, state->infeasibility_dual_workspace, state->num_variables, PDHCG_SCOPE_ROW);
+    state->dual_ray_objective = without_rounding_error(sum_primal_slack + sum_dual_slack, dual_magnitude) /
+        (state->constraint_bound_rescaling * state->objective_vector_rescaling);
 
     if (conic_rows)
     {
@@ -418,7 +453,7 @@ static void evaluate_candidates(pdhg_solver_state_t *state, double tolerance)
     /* A common ray normalization cancels in the certificate ratio. Keep its
        raw norm separate from the residual expressed in original units. */
     double scaling_factor = fmax(dual_ray_inf_norm, dual_slack_norm);
-    if (scaling_factor > 0.0)
+    if (scaling_factor > negligible_size)
     {
         state->max_dual_ray_infeasibility /= scaling_factor;
         state->dual_ray_objective /= scaling_factor;
@@ -430,12 +465,14 @@ static void evaluate_candidates(pdhg_solver_state_t *state, double tolerance)
     }
 
     /* The collectives inside run on every rank: the reduced tests are global. */
+    const double accuracy = fmax(tolerance, RAY_ACCURACY);
     if (certificate_meets_tolerance(state->max_dual_ray_infeasibility, state->dual_ray_objective, tolerance) &&
-        !dual_ray_in_dual_cones(state, conic_rows))
+        (dual_slack_norm > accuracy * scaling_factor || !dual_ray_in_dual_cones(state, conic_rows)))
         state->max_dual_ray_infeasibility = INFINITY;
     if (certificate_meets_tolerance(
             state->max_primal_ray_infeasibility, -state->primal_ray_linear_objective, tolerance) &&
-        !primal_ray_in_cones(state, conic_rows, primal_ray_inf_norm))
+        (state->max_primal_ray_infeasibility * state->constraint_bound_rescaling > accuracy ||
+         !primal_ray_in_cones(state, conic_rows, primal_ray_inf_norm)))
         state->max_primal_ray_infeasibility = INFINITY;
 }
 

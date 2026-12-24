@@ -23,15 +23,15 @@ extern "C"
 {
 #endif
     /* NULL selects the ordinary solver path for unsupported devices/problems. */
-    linearized_context_t *pdhcg_device_linearized_create(const pdhg_solver_state_t *state);
+    fused_context_t *pdhcg_device_fused_create(const pdhg_solver_state_t *state);
 
     /* Execute up to one evaluation period, saving candidates on the last step.
        The caller advances both iteration counts and evaluates the candidates.
        State vectors are available to the default device queue on return. */
-    void pdhcg_device_linearized_execute(pdhg_solver_state_t *state,
-                                         const pdhg_parameters_t *params,
-                                         int iterations);
-    void pdhcg_device_linearized_destroy(linearized_context_t *context);
+    void pdhcg_device_fused_execute(pdhg_solver_state_t *state,
+                                    const pdhg_parameters_t *params,
+                                    int iterations);
+    void pdhcg_device_fused_destroy(fused_context_t *context);
 #ifdef __cplusplus
 }
 #endif

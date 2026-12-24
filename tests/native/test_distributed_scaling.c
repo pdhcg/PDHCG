@@ -462,7 +462,7 @@ static void configure(pdhg_parameters_t *params, enum problem_kind kind, int pha
     params->has_pock_chambolle_alpha = phase == 2 || phase >= 4;
     params->pock_chambolle_alpha = phase == 2 ? 1.25 : 0.75;
     params->bound_objective_rescaling = phase >= 4;
-    params->non_diagonal_quadratic_mode = phase == 5 ? NON_DIAGONAL_QUADRATIC_LINEARIZED : NON_DIAGONAL_QUADRATIC_INNER;
+    params->non_diagonal_quadratic_mode = phase == 5 ? NON_DIAGONAL_QUADRATIC_SPLIT : NON_DIAGONAL_QUADRATIC_INNER;
     params->use_cone_preserving_scaling = kind != LOCAL_PSD;
 }
 

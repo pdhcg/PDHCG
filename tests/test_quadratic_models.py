@@ -99,7 +99,7 @@ def random_problem(seed, n=40, rank=6, rows=20):
     return sp.csr_matrix(r), a, rng.standard_normal(n), rng.standard_normal(rows)
 
 
-def solve(device, r, a, c, b, *, d=None, shift=1.0, q=None):
+def solve(device, r, a, c, b, *, d=None, shift=1.0, q=None, **params):
     """Solve with objective 0.5 x^T (shift I + Q + R^T D R) x + c^T x."""
     q = shift * sp.identity(c.size, format="csr") + (q if q is not None else 0)
     model = configure(Model(
@@ -110,6 +110,7 @@ def solve(device, r, a, c, b, *, d=None, shift=1.0, q=None):
         variable_lower_bound=np.full(c.size, -10.0), variable_upper_bound=np.full(c.size, 10.0),
     ), iteration_limit=20000)
     model.ModelSense = PDHCG.MINIMIZE
+    model.setParams(**params)
     model.optimize(device=device)
     assert model.Status == "OPTIMAL"
     return model.X, model.ObjVal
@@ -123,6 +124,13 @@ def test_identity_middle_matches_no_middle(solver_device):
     r, a, c, b = random_problem(seed=0)
     assert_close(solve(solver_device, r, a, c, b)[0],
                  solve(solver_device, r, a, c, b, d=np.ones(6))[0])
+
+
+@pytest.mark.parametrize("exact", [True, False])
+def test_zero_middle_drops_the_low_rank_term(solver_device, exact):
+    r, a, c, b = random_problem(seed=8)
+    assert_close(solve(solver_device, None, a, c, b)[0],
+                 solve(solver_device, r, a, c, b, d=np.zeros(6), ExactDualBlock=exact)[0])
 
 
 def test_diagonal_middle_matches_folded_r(solver_device):
@@ -183,3 +191,67 @@ def test_sparse_diagonal_middle_matches_vector(solver_device):
     d = np.array([0.3, 1.7, 0.9, 2.4, 0.5, 1.1])
     assert_close(solve(solver_device, r, a, c, b, d=d)[0],
                  solve(solver_device, r, a, c, b, d=sp.diags(d).tocsr())[0])
+
+
+@pytest.mark.parametrize("features, density", [(8, 1.0), (120, 0.02)])
+def test_exact_dual_block_matches_split(solver_device, features, density):
+    # L2-SVM dual: 0.5 (|Z x|^2 + |x|^2) - 1^T x, y^T x = 0, x >= 0.
+    rng = np.random.default_rng(7)
+    labels = np.where(rng.random(1500) < 0.5, 1.0, -1.0)
+    z = labels * (rng.standard_normal((features, 1500)) + 0.3 * labels)
+    z = sp.csr_matrix(z * (rng.random(z.shape) < density))
+    results = []
+    for exact in (True, False):
+        model = configure(Model(
+            objective_vector=-np.ones(1500), constraint_matrix=labels[None, :],
+            constraint_lower_bound=[0.0], constraint_upper_bound=[0.0],
+            objective_matrix=sp.identity(1500, format="csr"), objective_matrix_low_rank=z,
+            variable_lower_bound=np.zeros(1500),
+        ), tolerance=1e-7)
+        model.setParam("ExactDualBlock", exact)
+        model.optimize(device=solver_device)
+        assert model.Status == "OPTIMAL"
+        results.append(model)
+    assert_close(results[0].X, results[1].X)
+    assert results[0].IterCount <= 400
+
+
+@pytest.mark.parametrize("norm", ["linf", "l2"])
+@pytest.mark.parametrize("quadratic", [True, False])
+def test_relative_residuals(solver_device, quadratic, norm):
+    # Sizes for a QP: max(|b|, |Ax|) and max(|p|, |d|); for an LP: |b| and |p| + |d|.
+    matrix = np.array([[1.0, 2.0, 0.0], [0.0, 1.0, -1.0]])
+    lower, upper = np.array([3.0, -np.inf]), np.array([3.0, 40.0])
+    model = configure(Model(
+        objective_vector=[1.0, 2.0, -9.0], constraint_matrix=matrix,
+        constraint_lower_bound=lower, constraint_upper_bound=upper,
+        objective_matrix=sp.diags([0.4, 0.1, 0.01]).tocsr() if quadratic else None,
+        variable_lower_bound=np.zeros(3), variable_upper_bound=np.full(3, 100.0),
+    ), iteration_limit=30)
+    model.setParam("OptimalityNorm", norm)
+    model.optimize(device=solver_device)
+
+    def size(vector):
+        return np.linalg.norm(vector, np.inf if norm == "linf" else 2)
+
+    activity = matrix @ model.X
+    residual = size(activity - np.clip(activity, lower, upper))
+    bounds, objectives = size([3.0, 40.0]), [abs(model.ObjVal), abs(model.DualObj)]
+    assert residual > 0 and size(activity) > bounds
+    rows = max(bounds, size(activity)) if quadratic else bounds
+    objective = max(objectives) if quadratic else sum(objectives)
+    assert model.RelPrimalResidual == pytest.approx(residual / (1 + rows), rel=1e-6)
+    assert model.RelGap == pytest.approx(abs(model.ObjVal - model.DualObj) / (1 + objective), rel=1e-6)
+
+
+@pytest.mark.parametrize("rows", [0, 1])
+@pytest.mark.parametrize("cost, weight", [(1e3, 1.0), (1e6, 1.0), (1.0, 1e-4)])
+def test_diagonal_without_active_rows(solver_device, cost, weight, rows):
+    # min 0.5 weight x^2 - cost x, with or without the row x >= 0.
+    matrix = dict(constraint_matrix=np.ones((1, 1)), constraint_lower_bound=[0.0]) if rows else {}
+    model = configure(Model(
+        objective_vector=[-cost], objective_matrix=sp.diags([weight]).tocsr(), **matrix,
+    ), iteration_limit=1000)
+    model.optimize(device=solver_device)
+    assert model.Status == "OPTIMAL"
+    assert model.X[0] == pytest.approx(cost / weight, rel=1e-5)

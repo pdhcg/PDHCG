@@ -15,6 +15,7 @@ limitations under the License.
 */
 
 #include "pdhcg.h"
+#include "pdhg_core_op.h"
 #include "preprocess.h"
 #include "solver_state.h"
 
@@ -130,8 +131,61 @@ static void check_small_norm_estimates(void)
 
     check_relative("small-norm Q norm", state->quadratic_objective_term->norm, 10.0 * q_scale, 1e-3);
     check_relative("small-norm Q minimum eigenvalue", state->quadratic_objective_term->nonconvexity, q_scale, 1e-3);
-    check_relative("small-norm A singular value", 0.998 / state->step_size, 10.0 * a_scale, 1e-3);
+    if (state->inner_solver->mode != INNER_SOLVER_SPLIT)
+    {
+        fprintf(stderr, "default non-diagonal Q update is not the split\n");
+        ++failures;
+    }
+    else
+        check_relative("small-norm A singular value", state->inner_solver->split->constraint_norm, 10.0 * a_scale, 1e-3);
 
+    pdhg_solver_state_free(state);
+    qp_problem_free(problem);
+}
+
+/* ||A||^2 = 2 on (x1, x2) and ||Q|| = 25 on (x3, x4), so the joint norm is max(25 delta, 2 / delta), smallest at
+   delta = sqrt(2) / 5. The top eigenvector jumps between the blocks during the search. */
+static void check_split_step_on_orthogonal_blocks(void)
+{
+    static const int q_row[] = {0, 0, 0, 2, 4};
+    static const int q_col[] = {2, 3, 2, 3};
+    static const double q_val[] = {13.0, 12.0, 12.0, 13.0};
+    static const int a_row[] = {0, 2};
+    static const int a_col[] = {0, 1};
+    static const double a_val[] = {1.0, 1.0};
+    static const double objective[] = {1.0, 1.0, -1.0, -1.0};
+    static const double rhs[] = {1.0};
+    static const double lower[] = {0.0, 0.0, 0.0, 0.0};
+    matrix_desc_t Q = {.m = 4, .n = 4, .fmt = matrix_csr};
+    Q.data.csr.nnz = 4;
+    Q.data.csr.row_ptr = q_row;
+    Q.data.csr.col_ind = q_col;
+    Q.data.csr.vals = q_val;
+    matrix_desc_t A = {.m = 1, .n = 4, .fmt = matrix_csr};
+    A.data.csr.nnz = 2;
+    A.data.csr.row_ptr = a_row;
+    A.data.csr.col_ind = a_col;
+    A.data.csr.vals = a_val;
+    qp_problem_t *problem = create_qp_problem(
+        objective, &Q, NULL, NULL, &A, rhs, rhs, lower, NULL, NULL, 0, NULL, NULL, NULL, 0, NULL);
+
+    pdhg_parameters_t params;
+    set_default_parameters(&params);
+    params.verbose = 0;
+    params.l_inf_ruiz_iterations = 0;
+    params.curtis_reid_iterations = 0;
+    params.has_pock_chambolle_alpha = false;
+    params.bound_objective_rescaling = false;
+    params.sv_tol = 1e-6;
+    qp_problem_t *device_state = convert_problem_to_device(problem, NULL);
+    pdhg_solver_state_t *state = initialize_solver_state(&params, problem, device_state, NULL);
+    free_device_problem(device_state);
+    initialize_step_size_and_primal_weight(state, &params);
+
+    double delta = state->inner_solver->split->delta;
+    double joint = fmax(25.0 * delta, 2.0 / delta);
+    check_relative("split delta on orthogonal blocks", delta, sqrt(2.0) / 5.0, 0.05);
+    check_relative("split step on orthogonal blocks", state->step_size * sqrt(joint), 0.99, 0.01);
     pdhg_solver_state_free(state);
     qp_problem_free(problem);
 }
@@ -180,6 +234,7 @@ int main(void)
     check_information("sparse plus low-rank", make_problem(&Q_diag, &R, &D_twice_negative), sqrt(5.0), -sqrt(5.0));
 
     check_small_norm_estimates();
+    check_split_step_on_orthogonal_blocks();
 
     printf("%s\n", failures == 0 ? "PASS" : "FAIL");
     return failures == 0 ? 0 : 1;

@@ -19,8 +19,9 @@ limitations under the License.
 #include "cone_dispatch.h"
 #include "cone_utils.h"
 #include "device_cones.h"
+#include "device_dual_block.h"
+#include "device_fused.h"
 #include "device_kernels.h"
-#include "device_linearized.h"
 #include "device_scaling.h"
 #include "distributed_conic.h"
 #include "internal_types.h"
@@ -39,6 +40,10 @@ limitations under the License.
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
+
+/* Limits of the exact dual block: rows of R and A, and entries of its dense system per nonzero of the problem. */
+#define DUAL_BLOCK_MAX_SIZE 2000
+#define DUAL_BLOCK_MAX_FILL 4
 
 int get_global_n(pdhg_solver_state_t *state)
 {
@@ -208,6 +213,13 @@ static void initialize_quadratic_obj_term(pdhg_solver_state_t *state, processed_
     }
 }
 
+/* Up to the accuracy of the lambda_min estimate. A failed estimate counts as convex. */
+static bool split_objective_is_convex(const quadratic_objective_term_t *q)
+{
+    return !isfinite(q->nonconvexity) || q->nonconvexity >= -1e-6 * fmax(q->norm, 1e-300);
+}
+
+/* Diagonal Q has an exact prox on bounds and on every cone but PSD. */
 static inner_solver_mode_t select_inner_solver_mode(const pdhg_solver_state_t *state,
                                                     const pdhg_parameters_t *params)
 {
@@ -215,12 +227,142 @@ static inner_solver_mode_t select_inner_solver_mode(const pdhg_solver_state_t *s
     if (quad_type == PDHCG_NON_Q)
         return INNER_SOLVER_DIRECT;
     if (quad_type == PDHCG_DIAG_Q)
-        return state->cones.has_psd_cones ? INNER_SOLVER_LINEARIZED : INNER_SOLVER_DIRECT;
-    return uses_linearized_non_diagonal_update(params->non_diagonal_quadratic_mode, quad_type)
-        ? INNER_SOLVER_LINEARIZED : INNER_SOLVER_INNER_LOOP;
+        return state->cones.has_psd_cones ? INNER_SOLVER_SPLIT : INNER_SOLVER_DIRECT;
+    return params->non_diagonal_quadratic_mode == NON_DIAGONAL_QUADRATIC_INNER ? INNER_SOLVER_INNER_LOOP
+                                                                               : INNER_SOLVER_SPLIT;
 }
 
-static void initialize_inner_solver(pdhg_solver_state_t *state, const pdhg_parameters_t *params)
+/* Convex diagonal Q: D = Q, except on a PSD block, whose projection needs a multiple of I: the smallest entry. */
+static void initialize_split_diagonal(pdhg_solver_state_t *state, split_context_t *split, const cone_blocks_t *cones)
+{
+    int n = state->num_variables;
+    size_t bytes = (size_t)n * sizeof(double);
+    double max_lifted = 0.0;
+    ALLOC_ZERO(split->lifted_diagonal, bytes);
+    if (n > 0)
+    {
+        double *prox = (double *)safe_malloc(bytes);
+        double *lifted = (double *)safe_calloc((size_t)n, sizeof(double));
+        DEVICE_CHECK(pdhcg_device_copy(
+            prox, state->quadratic_objective_term->diagonal_objective_matrix, bytes, PDHCG_COPY_DEVICE_TO_HOST));
+        for (int cone = 0; cone < cones->num_cones; ++cone)
+        {
+            int start = cones->start_idx[cone];
+            int end = start + cone_block_length(cones, cone);
+            double smallest = INFINITY, largest = -INFINITY;
+            for (int i = start; i < end; ++i)
+            {
+                smallest = fmin(smallest, prox[i]);
+                largest = fmax(largest, prox[i]);
+            }
+            if (cones->type[cone] != CONE_PSD)
+            {
+                split->weighted_projection = split->weighted_projection || smallest < largest;
+                continue;
+            }
+            for (int i = start; i < end; ++i)
+            {
+                lifted[i] = prox[i] - smallest;
+                prox[i] = smallest;
+            }
+            max_lifted = fmax(max_lifted, largest - smallest);
+        }
+        DEVICE_CHECK(pdhcg_device_copy(split->prox_diagonal, prox, bytes, PDHCG_COPY_HOST_TO_DEVICE));
+        DEVICE_CHECK(pdhcg_device_copy(split->lifted_diagonal, lifted, bytes, PDHCG_COPY_HOST_TO_DEVICE));
+        free(prox);
+        free(lifted);
+    }
+    pdhcg_all_reduce_scalar(state->grid_context, &max_lifted, PDHCG_OP_MAX, PDHCG_SCOPE_ROW, false);
+    split->lifted_norm = max_lifted;
+}
+
+static void initialize_split_context(pdhg_solver_state_t *state, const cone_blocks_t *variable_cones)
+{
+    split_context_t *split = (split_context_t *)safe_calloc(1, sizeof(split_context_t));
+    int n = state->num_variables;
+    size_t bytes = (size_t)n * sizeof(double);
+    split->shared_w = state->current_lifted_solution != NULL;
+    if (split->shared_w)
+        split->current_w = state->current_lifted_solution;
+    else
+        ALLOC_ZERO(split->current_w, bytes);
+    ALLOC_ZERO(split->initial_w, bytes);
+    ALLOC_ZERO(split->reflected_w, bytes);
+    ALLOC_ZERO(split->pdhg_w, bytes);
+    ALLOC_ZERO(split->delta_w, bytes);
+    ALLOC_ZERO(split->effective_objective, bytes);
+    ALLOC_ZERO(split->prox_diagonal, bytes);
+    ALLOC_ZERO(split->norm_dual, (size_t)(state->num_constraints > 0 ? state->num_constraints : 1) * sizeof(double));
+    ALLOC_ZERO(split->norm_vector, bytes);
+    if (n > 0)
+    {
+        /* Same seed on every rank that holds this column block. */
+        double *host = (double *)safe_malloc(bytes);
+        unsigned int seed = 4321U + (unsigned int)get_n_start(state->grid_context);
+        for (int i = 0; i < n; ++i)
+            host[i] = 2.0 * (double)rand_r(&seed) / RAND_MAX - 1.0;
+        DEVICE_CHECK(pdhcg_device_copy(split->norm_vector, host, bytes, PDHCG_COPY_HOST_TO_DEVICE));
+        /* Random start of split_joint_norm; the first primal step overwrites it. */
+        DEVICE_CHECK(pdhcg_device_copy(split->effective_objective, host, bytes, PDHCG_COPY_HOST_TO_DEVICE));
+        free(host);
+    }
+
+    /* D = 0 for non-diagonal Q: G = Q - D must stay positive semidefinite, and the lambda_min estimate is too high
+       to use as D, above all on a singular Q. */
+    split->lifted_norm = state->quadratic_objective_term->norm / 0.998;
+    split->delta = 1.0;
+    split->lifted = true;
+    split->nonconvex = !split_objective_is_convex(state->quadratic_objective_term);
+    if (state->quadratic_objective_term->quad_obj_type == PDHCG_DIAG_Q && !split->nonconvex)
+        initialize_split_diagonal(state, split, variable_cones);
+    state->inner_solver->split = split;
+}
+
+static void free_split_context(split_context_t *split)
+{
+    if (!split)
+        return;
+    double *buffers[] = {split->shared_w ? NULL : split->current_w,
+                         split->initial_w,
+                         split->reflected_w,
+                         split->pdhg_w,
+                         split->delta_w,
+                         split->effective_objective,
+                         split->prox_diagonal,
+                         split->lifted_diagonal,
+                         split->norm_vector,
+                         split->norm_dual};
+    for (size_t i = 0; i < sizeof(buffers) / sizeof(buffers[0]); ++i)
+        if (buffers[i])
+            DEVICE_CHECK(pdhcg_device_free(buffers[i]));
+    free(split);
+}
+
+/* H = diagonal + R'MR on bounds and linear rows, with R and A short enough for one dense system per iteration. */
+static bool initialize_dual_block(pdhg_solver_state_t *state, const pdhg_parameters_t *params)
+{
+    const quadratic_objective_term_t *q = state->quadratic_objective_term;
+    if (!params->exact_dual_block || params->non_diagonal_quadratic_mode != NON_DIAGONAL_QUADRATIC_SPLIT ||
+        !quadratic_type_has_lowrank_component(q->quad_obj_type) || state->grid_context || state->has_variable_cones ||
+        state->affine_cones.num_blocks > 0)
+        return false;
+    int64_t size = (int64_t)q->num_rank_lowrank_obj + state->num_constraints;
+    int64_t entries = (int64_t)q->objective_lowrank_matrix->num_nonzeros + state->constraint_matrix->num_nonzeros +
+        state->num_variables;
+    if (size > DUAL_BLOCK_MAX_SIZE || size * size > DUAL_BLOCK_MAX_FILL * entries)
+        return false;
+    dual_block_context_t *block = pdhcg_device_dual_block_create(state);
+    if (!block)
+        return false;
+    state->inner_solver = (inner_solver_t *)safe_calloc(1, sizeof(inner_solver_t));
+    state->inner_solver->mode = INNER_SOLVER_DUAL_BLOCK;
+    state->inner_solver->dual_block = block;
+    return true;
+}
+
+static void initialize_inner_solver(pdhg_solver_state_t *state,
+                                    const pdhg_parameters_t *params,
+                                    const cone_blocks_t *variable_cones)
 {
     state->inner_solver = (inner_solver_t *)safe_calloc(1, sizeof(inner_solver_t));
 
@@ -229,8 +371,10 @@ static void initialize_inner_solver(pdhg_solver_state_t *state, const pdhg_param
     {
         ALLOC_ZERO(state->d_primal_step_size, sizeof(double));
         ALLOC_ZERO(state->d_dual_step_size, sizeof(double));
-        state->inner_solver->linearized_context = pdhcg_device_linearized_create(state);
-        if (state->inner_solver->linearized_context)
+        if (state->inner_solver->mode == INNER_SOLVER_SPLIT)
+            initialize_split_context(state, variable_cones);
+        state->inner_solver->fused_context = pdhcg_device_fused_create(state);
+        if (state->inner_solver->fused_context)
         {
             ALLOC_ZERO(state->d_inner_count, sizeof(int));
         }
@@ -514,6 +658,17 @@ static void collect_plain_cone_blocks(cone_blocks_t *plain,
     }
 }
 
+/* The start also carries the values of fixed cone entries, which alone are no start. */
+static bool has_primal_start(const qp_problem_t *problem, grid_context_t *grid_context)
+{
+    double given = 0.0;
+    for (int j = 0; problem->primal_start && j < problem->num_variables; ++j)
+        if (problem->primal_start[j] != 0.0 && !(problem->cones.is_fixed && problem->cones.is_fixed[j]))
+            given = 1.0;
+    pdhcg_all_reduce_scalar(grid_context, &given, PDHCG_OP_MAX, PDHCG_SCOPE_GLOBAL, false);
+    return given > 0.0;
+}
+
 static void initialize_cone_runtime(pdhg_solver_state_t *state, const qp_problem_t *working_problem)
 {
     memset(&state->cones, 0, sizeof(state->cones));
@@ -571,6 +726,26 @@ static void initialize_cone_runtime(pdhg_solver_state_t *state, const qp_problem
                               &working_problem->affine_cones,
                               working_problem->constraint_lower_bound,
                               working_problem->constraint_upper_bound);
+}
+
+double fixed_cone_entries_norm2(const qp_problem_t *device_problem, const pdhg_solver_state_t *state)
+{
+    double norm2 = 0.0;
+    if (device_problem->cones.is_fixed && device_problem->primal_start && state->num_variables > 0)
+    {
+        size_t bytes = (size_t)state->num_variables * sizeof(double);
+        double *value = (double *)safe_malloc(bytes);
+        double *scale = (double *)safe_malloc(bytes);
+        DEVICE_CHECK(pdhcg_device_copy(value, device_problem->primal_start, bytes, PDHCG_COPY_DEVICE_TO_HOST));
+        DEVICE_CHECK(pdhcg_device_copy(scale, state->variable_rescaling, bytes, PDHCG_COPY_DEVICE_TO_HOST));
+        for (int j = 0; j < state->num_variables; ++j)
+            if (device_problem->cones.is_fixed[j])
+                norm2 += value[j] * scale[j] * value[j] * scale[j];
+        free(value);
+        free(scale);
+    }
+    pdhcg_all_reduce_scalar(state->grid_context, &norm2, PDHCG_OP_SUM, PDHCG_SCOPE_ROW, false);
+    return norm2;
 }
 
 pdhg_solver_state_t *initialize_solver_state(const pdhg_parameters_t *params,
@@ -678,10 +853,16 @@ pdhg_solver_state_t *initialize_solver_state(const pdhg_parameters_t *params,
     DEVICE_CHECK(pdhcg_device_synchronize());
     state->rescaling_time_sec = monotonic_time_seconds() - start_rescaling;
 
-    /* Share [x; padding; y] storage, keeping y 16-byte aligned for cuSPARSE. */
+    /* Share [x; padding; y; padding; w] storage, keeping y and w 16-byte aligned for cuSPARSE: the CUDA split
+       applies [Q, -A'] to [w; y] in one SpMV. */
     size_t dual_offset = (size_t)n_vars + (n_cons > 0 ? n_vars % 2 : 0);
-    ALLOC_ZERO(state->current_primal_solution, (dual_offset + (size_t)n_cons) * sizeof(double));
+    size_t lifted_end = dual_offset + (size_t)n_cons;
+    bool reserve_lifted = state->quadratic_objective_term->quad_obj_type != PDHCG_NON_Q && n_vars > 0;
+    size_t lifted_offset = lifted_end + (reserve_lifted ? lifted_end % 2 : 0);
+    ALLOC_ZERO(state->current_primal_solution,
+               (reserve_lifted ? lifted_offset + (size_t)n_vars : lifted_end) * sizeof(double));
     state->current_dual_solution = state->current_primal_solution + dual_offset;
+    state->current_lifted_solution = reserve_lifted ? state->current_primal_solution + lifted_offset : NULL;
     ALLOC_ZERO(state->pdhg_primal_solution, var_bytes);
     ALLOC_ZERO(state->reflected_primal_solution, var_bytes);
     int rank = quadratic_type_has_lowrank_component(state->quadratic_objective_term->quad_obj_type)
@@ -862,6 +1043,7 @@ pdhg_solver_state_t *initialize_solver_state(const pdhg_parameters_t *params,
     }
 
     state->num_original_variables = working_problem->num_original_variables;
+    state->has_primal_start = has_primal_start(working_problem, grid_context);
     initialize_cone_runtime(state, working_problem);
     if (state->has_variable_cones)
     {
@@ -882,8 +1064,11 @@ pdhg_solver_state_t *initialize_solver_state(const pdhg_parameters_t *params,
     DEVICE_CHECK(pdhcg_device_copy(
         state->reflected_primal_solution, state->initial_primal_solution, var_bytes, PDHCG_COPY_DEVICE_TO_DEVICE));
 
-    initialize_quadratic_term_information(state, params);
-    initialize_inner_solver(state, params);
+    if (!initialize_dual_block(state, params))
+    {
+        initialize_quadratic_term_information(state, params);
+        initialize_inner_solver(state, params, &working_problem->cones);
+    }
 
     DEVICE_CHECK(pdhcg_device_allocate((void **)&state->ones_primal, state->num_variables * sizeof(double)));
     DEVICE_CHECK(pdhcg_device_allocate((void **)&state->ones_dual, state->num_constraints * sizeof(double)));
@@ -910,7 +1095,10 @@ pdhg_solver_state_t *initialize_solver_state(const pdhg_parameters_t *params,
         printf("Problem Type: %s\n", problem_type_to_string(state->problem_type));
         printf("Quadratic Objective Matrix Type: %s\n",
                quad_obj_type_to_string(state->quadratic_objective_term->quad_obj_type));
-        if (state->quadratic_objective_term->quad_obj_type != PDHCG_NON_Q)
+        if (state->inner_solver->mode == INNER_SOLVER_DUAL_BLOCK)
+            printf("Exact Dual Block Size: %d\n",
+                   state->quadratic_objective_term->num_rank_lowrank_obj + state->num_constraints);
+        else if (state->quadratic_objective_term->quad_obj_type != PDHCG_NON_Q)
         {
             printf("Quadratic Objective Norm Estimate: %.3e\n", state->quadratic_objective_term->norm);
             printf("Quadratic Objective Minimum Eigenvalue Estimate: %.3e\n",
@@ -951,7 +1139,10 @@ void pdhg_solver_state_free(pdhg_solver_state_t *state)
     }
 
     if (state->inner_solver)
-        pdhcg_device_linearized_destroy(state->inner_solver->linearized_context);
+    {
+        pdhcg_device_fused_destroy(state->inner_solver->fused_context);
+        pdhcg_device_dual_block_destroy(state->inner_solver->dual_block);
+    }
 
     if (state->d_primal_step_size)
         DEVICE_CHECK(pdhcg_device_free(state->d_primal_step_size));
@@ -1109,6 +1300,7 @@ void pdhg_solver_state_free(pdhg_solver_state_t *state)
         }
         if (state->inner_solver->primal_buffer)
             DEVICE_CHECK(pdhcg_device_free(state->inner_solver->primal_buffer));
+        free_split_context(state->inner_solver->split);
         free(state->inner_solver);
     }
 

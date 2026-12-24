@@ -23,7 +23,8 @@ extern "C"
 {
 #endif
 
-    void restore_qcqp_result_dimensions(pdhcg_result_t *result, const qp_problem_t *original);
+    /* Put the dual solution of the transformed problem back on the rows of the original one. */
+    void restore_qcqp_result(pdhcg_result_t *result, const qp_problem_t *original, const qp_problem_t *transformed);
 
 #ifdef __cplusplus
 }

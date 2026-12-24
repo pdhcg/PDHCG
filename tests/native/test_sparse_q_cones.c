@@ -16,7 +16,7 @@ limitations under the License.
 
 /*
  * E2E test for off-diagonal (sparse) Q on non-cone vars coupled to a SOC cone.
- * Exercises both inner-proximal and linearized SPARSE_Q updates with the same
+ * Exercises both inner-proximal and split SPARSE_Q updates with the same
  * cone projection. Variables: (a, b, v, w, z); Q couples (a, b); (v, w, z) is K_soc.
  */
 
@@ -79,8 +79,8 @@ int main(void)
     params.termination_criteria.iteration_limit = 100000;
     params.termination_criteria.time_sec_limit = 30.0;
     int pass = 1;
-    const non_diagonal_quadratic_mode_t modes[] = {NON_DIAGONAL_QUADRATIC_INNER, NON_DIAGONAL_QUADRATIC_LINEARIZED};
-    const char *mode_names[] = {"inner", "linearized"};
+    const non_diagonal_quadratic_mode_t modes[] = {NON_DIAGONAL_QUADRATIC_INNER, NON_DIAGONAL_QUADRATIC_SPLIT};
+    const char *mode_names[] = {"inner", "split"};
     for (int mode = 0; mode < 2; ++mode)
     {
         params.non_diagonal_quadratic_mode = modes[mode];

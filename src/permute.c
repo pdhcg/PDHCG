@@ -205,6 +205,34 @@ void permute_problem_data(qp_problem_t *qp, const int *row_perm, const int *col_
     free(inv_col_perm);
 }
 
+void remove_rows(qp_problem_t *qp, int *new_row)
+{
+    CsrComponent *A = qp->constraint_matrix;
+    int rows = 0, nonzeros = 0;
+    for (int row = 0, begin = 0, end; row < qp->num_constraints; ++row, begin = end)
+    {
+        end = A->row_ptr[row + 1];
+        if (new_row[row] < 0)
+            continue;
+        qp->constraint_lower_bound[rows] = qp->constraint_lower_bound[row];
+        qp->constraint_upper_bound[rows] = qp->constraint_upper_bound[row];
+        qp->affine_cone_offset[rows] = qp->affine_cone_offset[row];
+        if (qp->dual_start)
+            qp->dual_start[rows] = qp->dual_start[row];
+        for (int k = begin; k < end; ++k, ++nonzeros)
+        {
+            A->col_ind[nonzeros] = A->col_ind[k];
+            A->val[nonzeros] = A->val[k];
+        }
+        new_row[row] = rows;
+        A->row_ptr[++rows] = nonzeros;
+    }
+    qp->num_constraints = rows;
+    qp->constraint_matrix_num_nonzeros = nonzeros;
+    for (int cone = 0; cone < qp->affine_cones.num_cones; ++cone)
+        qp->affine_cones.start_idx[cone] = new_row[qp->affine_cones.start_idx[cone]];
+}
+
 bool permute_problem(qp_problem_t *qp, int *row_perm, int *col_perm)
 {
     if (!qp || (qp->num_constraints > 0 && !row_perm) || (qp->num_variables > 0 && !col_perm))

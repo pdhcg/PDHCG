@@ -20,41 +20,6 @@ limitations under the License.
 #include "pdhcg_kernels.h"
 #include <math.h>
 
-__global__ void compute_and_rescale_reduced_cost_kernel(double *reduced_cost,
-                                                        const double *objective,
-                                                        const double *dual_product,
-                                                        const double *variable_rescaling,
-                                                        const double objective_vector_rescaling,
-                                                        const double constraint_bound_rescaling,
-                                                        int n_vars)
-{
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n_vars)
-    {
-        reduced_cost[i] = (objective[i] - dual_product[i]) * variable_rescaling[i] / objective_vector_rescaling;
-    }
-}
-
-void pdhcg_device_compute_and_rescale_reduced_cost(double *reduced_cost,
-                                                   const double *objective,
-                                                   const double *dual_product,
-                                                   const double *variable_rescaling,
-                                                   const double objective_vector_rescaling,
-                                                   const double constraint_bound_rescaling,
-                                                   int n_vars)
-{
-    int count = n_vars;
-    if (count <= 0)
-        return;
-    compute_and_rescale_reduced_cost_kernel<<<(count + THREADS_PER_BLOCK - 1) / THREADS_PER_BLOCK, THREADS_PER_BLOCK>>>(reduced_cost,
-                                                                          objective,
-                                                                          dual_product,
-                                                                          variable_rescaling,
-                                                                          objective_vector_rescaling,
-                                                                          constraint_bound_rescaling,
-                                                                          n_vars);
-}
-
 __global__ void
 element_wise_mul_kernel(const double *__restrict__ A, const double *__restrict__ B, double *__restrict__ C, int n)
 {
@@ -695,104 +660,6 @@ void pdhcg_device_compute_delta_solution(const double *initial_primal,
         return;
     compute_delta_solution_kernel<<<(count + THREADS_PER_BLOCK - 1) / THREADS_PER_BLOCK, THREADS_PER_BLOCK>>>(
         initial_primal, pdhg_primal, delta_primal, initial_dual, pdhg_dual, delta_dual, n_vars, n_cons);
-}
-
-__global__ void primal_gradient_descent_kernel(const double *dual_product,
-                                               const double *current_primal_solution,
-                                               double *reflected_primal,
-                                               const double *objective_vector,
-                                               const double *objective_product,
-                                               const double *var_lb,
-                                               const double *var_ub,
-                                               const double stepsize,
-                                               const int n_vars)
-{
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n_vars)
-    {
-        double current_grad = objective_product[i] + objective_vector[i] - dual_product[i];
-        double current_primal_sol = current_primal_solution[i];
-        double next_primal_sol = current_primal_sol - stepsize * current_grad;
-        next_primal_sol = fmax(var_lb[i], fmin(next_primal_sol, var_ub[i]));
-        reflected_primal[i] = 2.0 * next_primal_sol - current_primal_sol;
-    }
-}
-
-void pdhcg_device_primal_gradient_descent(const double *dual_product,
-                                          const double *current_primal_solution,
-                                          double *reflected_primal,
-                                          const double *objective_vector,
-                                          const double *objective_product,
-                                          const double *var_lb,
-                                          const double *var_ub,
-                                          const double stepsize,
-                                          const int n_vars)
-{
-    int count = n_vars;
-    if (count <= 0)
-        return;
-    primal_gradient_descent_kernel<<<(count + THREADS_PER_BLOCK - 1) / THREADS_PER_BLOCK, THREADS_PER_BLOCK>>>(dual_product,
-                                                                 current_primal_solution,
-                                                                 reflected_primal,
-                                                                 objective_vector,
-                                                                 objective_product,
-                                                                 var_lb,
-                                                                 var_ub,
-                                                                 stepsize,
-                                                                 n_vars);
-}
-
-__global__ void primal_gradient_descent_kernel_major(const double *dual_product,
-                                                     const double *current_primal_solution,
-                                                     double *reflected_primal,
-                                                     const unsigned char *coordinate_type,
-                                                     double *pdhg_primal_solution,
-                                                     const double *objective_vector,
-                                                     const double *objective_product,
-                                                     const double *var_lb,
-                                                     const double *var_ub,
-                                                     const double stepsize,
-                                                     const int n_vars)
-{
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n_vars)
-    {
-        double current_grad = objective_product[i] + objective_vector[i] - dual_product[i];
-        double current_primal_sol = current_primal_solution[i];
-        double next_primal_sol = current_primal_sol - stepsize * current_grad;
-        next_primal_sol = fmax(var_lb[i], fmin(next_primal_sol, var_ub[i]));
-        pdhg_primal_solution[i] = next_primal_sol;
-        if (!coordinate_type || coordinate_type[i] == 0)
-            reflected_primal[i] = 2.0 * next_primal_sol - current_primal_sol;
-    }
-}
-
-void pdhcg_device_primal_gradient_descent_kernel_major(const double *dual_product,
-                                                       const double *current_primal_solution,
-                                                       double *reflected_primal,
-                                                       const unsigned char *coordinate_type,
-                                                       double *pdhg_primal_solution,
-                                                       const double *objective_vector,
-                                                       const double *objective_product,
-                                                       const double *var_lb,
-                                                       const double *var_ub,
-                                                       const double stepsize,
-                                                       const int n_vars)
-{
-    int count = n_vars;
-    if (count <= 0)
-        return;
-    primal_gradient_descent_kernel_major<<<(count + THREADS_PER_BLOCK - 1) / THREADS_PER_BLOCK, THREADS_PER_BLOCK>>>(dual_product,
-                                                                       current_primal_solution,
-                                                                       reflected_primal,
-                                                                       coordinate_type,
-                                                                       pdhg_primal_solution,
-                                                                       objective_vector,
-                                                                       objective_product,
-                                                                       var_lb,
-                                                                       var_ub,
-                                                                       stepsize,
-                                                                       n_vars);
 }
 
 __global__ void compute_bb_alpha_safeguard_kernel(const double *d_norm_gtg, const double *d_tmp, double *d_alpha)
@@ -1814,6 +1681,7 @@ __global__ void compute_and_rescale_reduced_cost_qp_kernel(double *__restrict__ 
                                                            const double constraint_bound_rescaling,
                                                            const double *__restrict__ variable_lower_bound,
                                                            const double *__restrict__ variable_upper_bound,
+                                                           const unsigned char *coordinate_type,
                                                            int n_vars)
 {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -1827,11 +1695,13 @@ __global__ void compute_and_rescale_reduced_cost_qp_kernel(double *__restrict__ 
 
         double rc = (grad_i - dual_product[i]) * variable_rescaling[i] / objective_vector_rescaling;
 
-        if (!isfinite(variable_lower_bound[i]))
+        /* On a cone it is the multiplier of the cone, whatever its sign. */
+        bool box = !coordinate_type || coordinate_type[i] == 0;
+        if (box && !isfinite(variable_lower_bound[i]))
         {
             rc = fmin(rc, 0.0);
         }
-        if (!isfinite(variable_upper_bound[i]))
+        if (box && !isfinite(variable_upper_bound[i]))
         {
             rc = fmax(rc, 0.0);
         }
@@ -1849,6 +1719,7 @@ void pdhcg_device_compute_and_rescale_reduced_cost_qp(double *__restrict__ reduc
                                                       const double constraint_bound_rescaling,
                                                       const double *__restrict__ variable_lower_bound,
                                                       const double *__restrict__ variable_upper_bound,
+                                                      const unsigned char *coordinate_type,
                                                       int n_vars)
 {
     int count = n_vars;
@@ -1863,5 +1734,6 @@ void pdhcg_device_compute_and_rescale_reduced_cost_qp(double *__restrict__ reduc
                                                                              constraint_bound_rescaling,
                                                                              variable_lower_bound,
                                                                              variable_upper_bound,
+                                                                             coordinate_type,
                                                                              n_vars);
 }

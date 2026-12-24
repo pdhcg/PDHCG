@@ -86,6 +86,9 @@ extern "C"
 
     void compute_interaction_and_movement(pdhg_solver_state_t *solver_state, double *interaction, double *movement);
 
+    /* Iterations until the next check. */
+    int check_interval(int total_count, int termination_evaluation_frequency);
+
     bool should_do_adaptive_restart(pdhg_solver_state_t *solver_state,
                                     const restart_parameters_t *restart_params,
                                     int termination_evaluation_frequency);
@@ -127,11 +130,6 @@ extern "C"
     static inline bool quadratic_type_has_lowrank_component(quad_obj_type_t type)
     {
         return type == PDHCG_LOW_RANK_Q || type == PDHCG_LOW_RANK_PLUS_SPARSE_Q;
-    }
-
-    static inline bool uses_linearized_non_diagonal_update(non_diagonal_quadratic_mode_t mode, quad_obj_type_t type)
-    {
-        return mode == NON_DIAGONAL_QUADRATIC_LINEARIZED && type != PDHCG_NON_Q && type != PDHCG_DIAG_Q;
     }
 
     quad_obj_type_t detect_q_type(const CsrComponent *sparse_component,

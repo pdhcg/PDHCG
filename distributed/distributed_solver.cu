@@ -27,7 +27,6 @@ limitations under the License.
 #include "permute.h"
 #include "preprocess.h"
 #include "presolve_wrapper.h"
-#include "qcqp_transform.h"
 #include "solver.h"
 #include "solver_state.h"
 #include "spmv_backend.h"
@@ -171,31 +170,18 @@ pdhcg_result_t *create_result_from_state_distributed(pdhg_solver_state_t *state,
 
     update_obj_product(state, state->pdhg_primal_solution);
 
-    if (state->problem_type == LP)
-    {
-        pdhcg_device_compute_and_rescale_reduced_cost(
-            state->dual_slack,
-            state->objective_vector,
-            state->dual_product,
-            state->variable_rescaling,
-            state->objective_vector_rescaling,
-            state->constraint_bound_rescaling,
-            state->num_variables);
-    }
-    else
-    {
-        pdhcg_device_compute_and_rescale_reduced_cost_qp(
-            state->dual_slack,
-            state->objective_vector,
-            state->quadratic_objective_term->primal_obj_product,
-            state->dual_product,
-            state->variable_rescaling,
-            state->objective_vector_rescaling,
-            state->constraint_bound_rescaling,
-            state->variable_lower_bound,
-            state->variable_upper_bound,
-            state->num_variables);
-    }
+    pdhcg_device_compute_and_rescale_reduced_cost_qp(
+        state->dual_slack,
+        state->objective_vector,
+        state->quadratic_objective_term->primal_obj_product,
+        state->dual_product,
+        state->variable_rescaling,
+        state->objective_vector_rescaling,
+        state->constraint_bound_rescaling,
+        state->variable_lower_bound,
+        state->variable_upper_bound,
+        state->cones.coordinate_type,
+        state->num_variables);
 
     rescale_solution(state);
 
@@ -322,8 +308,9 @@ static pdhcg_result_t *distributed_optimize_core(const pdhg_parameters_t *params
         bool do_restart =
             should_do_adaptive_restart(state, &params->restart_params, params->termination_evaluation_frequency);
         int iterations = params->termination_criteria.iteration_limit - state->total_count;
-        if (iterations > params->termination_evaluation_frequency)
-            iterations = params->termination_evaluation_frequency;
+        int interval = check_interval(state->total_count, params->termination_evaluation_frequency);
+        if (iterations > interval)
+            iterations = interval;
         if (do_restart)
             perform_restart(state, params);
 
@@ -349,6 +336,68 @@ static pdhcg_result_t *distributed_optimize_core(const pdhg_parameters_t *params
     return result;
 }
 
+/* Solves the problem of rank 0 as it is given; rank 0 gets the result. */
+static pdhcg_result_t *distributed_solve_model(const pdhg_parameters_t *params,
+                                               const qp_problem_t *problem,
+                                               grid_context_t *grid_context)
+{
+    const bool root = grid_context->rank_global == 0;
+    const qp_problem_t *working_problem = NULL;
+    qp_problem_t *preprocessed_problem = NULL;
+    qp_problem_t *dummy_problem = NULL;
+    qp_problem_t *permuted_problem = NULL;
+    int *row_perm = NULL;
+    int *col_perm = NULL;
+
+    if (root)
+        working_problem = preprocessed_problem = preprocess_conic_problem(problem);
+    int failed = root && !preprocessed_problem;
+    MPI_Bcast(&failed, 1, MPI_INT, 0, grid_context->comm_global);
+    if (failed)
+        return NULL;
+
+    if (root)
+    {
+        if (working_problem->num_constraints == 0 || working_problem->constraint_matrix == NULL)
+        {
+            dummy_problem = create_problem_with_dummy_constraint(working_problem);
+            working_problem = dummy_problem;
+        }
+        if (params->permute_method != NO_PERMUTATION)
+        {
+            row_perm = (int *)malloc(working_problem->num_constraints * sizeof(int));
+            col_perm = (int *)malloc(working_problem->num_variables * sizeof(int));
+
+            generate_cone_aware_permutation(
+                working_problem, params->permute_method, params->permute_block_size, col_perm);
+            generate_affine_cone_aware_row_permutation(
+                working_problem, params->permute_method, params->permute_block_size, row_perm);
+
+            permuted_problem = permute_problem_return_new(working_problem, row_perm, col_perm);
+            working_problem = permuted_problem;
+        }
+    }
+
+    pdhcg_result_t *result = distributed_optimize_core(params, working_problem, grid_context);
+    if (!root)
+        return NULL;
+
+    if (result)
+    {
+        if (permuted_problem)
+            repermute_solution(result, row_perm, col_perm);
+        result->num_constraints = problem->num_constraints;
+        result->num_nonzeros = problem->constraint_matrix_num_nonzeros;
+        postprocess_conic_solution(result, problem);
+    }
+    free(row_perm);
+    free(col_perm);
+    qp_problem_free(permuted_problem);
+    qp_problem_free(dummy_problem);
+    free_preprocessed_conic_problem(preprocessed_problem, problem);
+    return result;
+}
+
 pdhcg_result_t *distributed_optimize(const pdhg_parameters_t *params, const qp_problem_t *original_problem)
 {
     pdhg_parameters_t default_params;
@@ -368,26 +417,15 @@ pdhcg_result_t *distributed_optimize(const pdhg_parameters_t *params, const qp_p
     if (fixed_section_invalid)
         return NULL;
 
-    const qp_problem_t *input_problem = original_problem;
-    qp_problem_t *transformed = NULL;
-    int transform_failed = 0;
+    reformulation_t reformulation = {};
+    int reformulation_failed = 0;
     if (rank_global == 0)
     {
-        if (!original_problem)
-            transform_failed = 1;
-        else if (original_problem->num_quadratic_constraints > 0)
-        {
-            transformed = qcqp_to_socp_qp(original_problem, params->default_cone_type);
-            transform_failed = transformed == NULL;
-            original_problem = transformed;
-            if (transformed && params->verbose >= 1)
-                fprintf(stderr, "[QCQP] %d quadratic constraint(s) reformulated; %d vars, %d rows, %d nnz.\n",
-                        input_problem->num_quadratic_constraints, transformed->num_variables,
-                        transformed->num_constraints, transformed->constraint_matrix_num_nonzeros);
-        }
+        reformulation_failed = !original_problem || !pdhcg_reformulate(original_problem, params, &reformulation);
+        original_problem = reformulation.problem;
     }
-    MPI_Bcast(&transform_failed, 1, MPI_INT, 0, MPI_COMM_WORLD);
-    if (transform_failed)
+    MPI_Bcast(&reformulation_failed, 1, MPI_INT, 0, MPI_COMM_WORLD);
+    if (reformulation_failed)
         return NULL;
 
     select_valid_grid_size(params, original_problem, &sub_params);
@@ -401,17 +439,11 @@ pdhcg_result_t *distributed_optimize(const pdhg_parameters_t *params, const qp_p
 
     const qp_problem_t *working_problem = original_problem;
     pdhcg_presolve_info_t *presolve_info = NULL;
-    const qp_problem_t *conic_source = NULL;
-    qp_problem_t *preprocessed_problem = NULL;
-    qp_problem_t *dummy_problem = NULL;
-    qp_problem_t *permuted_problem = NULL;
-    int *row_perm = NULL;
-    int *col_perm = NULL;
     int is_solved_early = 0;
 
     if (grid_context.rank_global == 0)
     {
-        if (params->presolve && original_problem->affine_cones.num_cones == 0 && pdhcg_presolve_available())
+        if (params->presolve && pdhcg_presolve_available())
         {
             presolve_info = pdhcg_presolve(original_problem, params);
             if (presolve_info)
@@ -426,49 +458,6 @@ pdhcg_result_t *distributed_optimize(const pdhg_parameters_t *params, const qp_p
                 }
             }
         }
-
-        if (!is_solved_early)
-        {
-            conic_source = working_problem;
-            preprocessed_problem = preprocess_conic_problem(conic_source);
-            transform_failed = preprocessed_problem == NULL;
-            working_problem = preprocessed_problem;
-        }
-
-        if (!is_solved_early && !transform_failed)
-        {
-            if (working_problem->num_constraints == 0 || working_problem->constraint_matrix == NULL)
-            {
-                dummy_problem = create_problem_with_dummy_constraint(working_problem);
-                working_problem = dummy_problem;
-            }
-        }
-
-        if (!is_solved_early && !transform_failed && params->permute_method != NO_PERMUTATION)
-        {
-            row_perm = (int *)malloc(working_problem->num_constraints * sizeof(int));
-            col_perm = (int *)malloc(working_problem->num_variables * sizeof(int));
-
-            generate_cone_aware_permutation(
-                working_problem, params->permute_method, params->permute_block_size, col_perm);
-            generate_affine_cone_aware_row_permutation(
-                working_problem, params->permute_method, params->permute_block_size, row_perm);
-
-            permuted_problem = permute_problem_return_new(working_problem, row_perm, col_perm);
-            working_problem = permuted_problem;
-        }
-    }
-
-    MPI_Bcast(&transform_failed, 1, MPI_INT, 0, grid_context.comm_global);
-    if (transform_failed)
-    {
-        if (grid_context.rank_global == 0)
-        {
-            pdhcg_presolve_info_free(presolve_info);
-            qp_problem_free(transformed);
-        }
-        destroy_parallel_context(&grid_context);
-        return NULL;
     }
 
     MPI_Bcast(&is_solved_early, 1, MPI_INT, 0, grid_context.comm_global);
@@ -478,12 +467,12 @@ pdhcg_result_t *distributed_optimize(const pdhg_parameters_t *params, const qp_p
         if (grid_context.rank_global == 0)
         {
             result = pdhcg_create_result_from_presolve(presolve_info, original_problem);
-            restore_qcqp_result_dimensions(result, transformed ? input_problem : NULL);
+            pdhcg_restore_result(result, &reformulation);
             if (result)
                 pdhg_final_log(result, params);
             if (presolve_info)
                 pdhcg_presolve_info_free(presolve_info);
-            qp_problem_free(transformed);
+            pdhcg_reformulation_free(&reformulation);
             destroy_parallel_context(&grid_context);
             return result;
         }
@@ -491,64 +480,51 @@ pdhcg_result_t *distributed_optimize(const pdhg_parameters_t *params, const qp_p
         return NULL;
     }
 
-    result = distributed_optimize_core(&sub_params, working_problem, &grid_context);
+    result = distributed_solve_model(&sub_params, working_problem, &grid_context);
 
-    if (grid_context.rank_global == 0 && result != NULL)
+    int resume = 0;
+    qp_problem_t resumed;
+    pdhg_parameters_t remaining = sub_params;
+    if (result && presolve_info && presolve_info->reduced_problem)
     {
-        if (params->permute_method != NO_PERMUTATION)
+        pdhcg_postsolve_status_t postsolve = pdhcg_postsolve_detailed(presolve_info, result, original_problem);
+        if (postsolve == PDHCG_POSTSOLVE_FAILED)
         {
-            repermute_solution(result, row_perm, col_perm);
-            free(row_perm);
-            free(col_perm);
-            if (permuted_problem)
-                qp_problem_free(permuted_problem);
+            fprintf(stderr, "Error: postsolve failed.\n");
+            pdhcg_result_free(result);
+            result = NULL;
         }
-
-        result->num_constraints = conic_source->num_constraints;
-        result->num_nonzeros = conic_source->constraint_matrix_num_nonzeros;
-        postprocess_conic_solution(result, conic_source);
-
-        if (presolve_info && presolve_info->reduced_problem)
+        else if (postsolve == PDHCG_POSTSOLVE_PRIMAL_ONLY && result->termination_reason == TERMINATION_REASON_OPTIMAL)
         {
-            pdhcg_postsolve_status_t postsolve =
-                pdhcg_postsolve_detailed(presolve_info, result, original_problem);
-            if (postsolve == PDHCG_POSTSOLVE_FAILED)
-            {
-                fprintf(stderr, "Error: PreFOS postsolve failed.\n");
-                pdhcg_result_free(result);
-                result = NULL;
-            }
-            else if (postsolve == PDHCG_POSTSOLVE_PRIMAL_ONLY)
-                result->termination_reason = TERMINATION_REASON_UNSPECIFIED;
+            /* As in optimize(). */
+            result->termination_reason = TERMINATION_REASON_UNSPECIFIED;
+            resume = 1;
+            pdhcg_resume_problem(result, original_problem, &sub_params, &resumed, &remaining);
+            remaining.verbose = params->verbose > 1 ? params->verbose : 0; /* the header is out already */
+            if (params->verbose > 1)
+                printf("Going on with the original problem...\n");
         }
+    }
+    MPI_Bcast(&resume, 1, MPI_INT, 0, grid_context.comm_global);
+    if (resume)
+    {
+        MPI_Bcast(&remaining.termination_criteria,
+                  sizeof(remaining.termination_criteria),
+                  MPI_BYTE,
+                  0,
+                  grid_context.comm_global);
+        pdhcg_result_t *checked = distributed_solve_model(&remaining, &resumed, &grid_context);
+        if (grid_context.rank_global == 0)
+            result = pdhcg_join_results(result, checked);
+    }
 
-        if (dummy_problem)
-        {
-            qp_problem_free(dummy_problem);
-        }
-
-        restore_qcqp_result_dimensions(result, transformed ? input_problem : NULL);
+    if (grid_context.rank_global == 0)
+    {
+        pdhcg_restore_result(result, &reformulation);
         if (result)
             pdhg_final_log(result, params);
-        free_preprocessed_conic_problem(preprocessed_problem, conic_source);
         pdhcg_presolve_info_free(presolve_info);
-        qp_problem_free(transformed);
-    }
-    else if (grid_context.rank_global != 0)
-    {
-        result = NULL;
-    }
-    else
-    {
-        free(row_perm);
-        free(col_perm);
-        if (permuted_problem)
-            qp_problem_free(permuted_problem);
-        if (dummy_problem)
-            qp_problem_free(dummy_problem);
-        free_preprocessed_conic_problem(preprocessed_problem, conic_source);
-        pdhcg_presolve_info_free(presolve_info);
-        qp_problem_free(transformed);
+        pdhcg_reformulation_free(&reformulation);
     }
 
     destroy_parallel_context(&grid_context);

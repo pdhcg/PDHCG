@@ -56,15 +56,11 @@ typedef struct
 {
     double *row_scale;
     double *column_scale;
-    double *quadratic_stat;
-    double *rank_stat;
-    double *middle_weight;
     double *global_column_scale;
     scaling_cones_t variable_cones;
     scaling_cones_t affine_cones;
     scaling_cones_t split_variable_cones;
     scaling_cones_t split_affine_cones;
-    bool include_quadratic;
     bool preserve_cones;
     bool reduce_rows;
     bool reduce_columns;
@@ -221,29 +217,12 @@ __global__ static void row_statistic_kernel(
         statistic[row] = take_square_root ? (value < SCALING_EPSILON ? 1.0 : sqrt(value)) : value;
 }
 
-__global__ static void
-absolute_matvec_kernel(device_sparse_matrix_csr_t matrix, int rows, const double *vector, double *result, bool add)
-{
-    int row = blockIdx.x * SCALING_WARPS + (threadIdx.x >> 5);
-    int lane = threadIdx.x & 31;
-    if (row >= rows)
-        return;
-    double value = 0.0;
-    for (int index = matrix.row_ptr[row] + lane; index < matrix.row_ptr[row + 1]; index += 32)
-        value += fabs(matrix.val[index]) * vector[matrix.col_ind[index]];
-    value = warp_sum(value);
-    if (lane == 0)
-        result[row] = add ? result[row] + value : value;
-}
-
-__global__ static void sqrt_statistic_kernel(double *statistic, const double *quadratic, int count, bool maximum)
+__global__ static void sqrt_statistic_kernel(double *statistic, int count)
 {
     int index = blockIdx.x * blockDim.x + threadIdx.x;
     if (index >= count)
         return;
     double value = statistic[index];
-    if (quadratic)
-        value = maximum ? fmax(value, quadratic[index]) : value + quadratic[index];
     statistic[index] = value < SCALING_EPSILON ? 1.0 : sqrt(value);
 }
 
@@ -451,7 +430,6 @@ quadratic_row_scaling(pdhg_solver_state_t *state, scaling_workspace_t *workspace
 
 static void scale_problem(pdhg_solver_state_t *state, scaling_workspace_t *workspace)
 {
-    quadratic_objective_term_t *term = state->quadratic_objective_term;
     int rows = state->num_constraints;
     int columns = state->num_variables;
     if (columns)
@@ -470,14 +448,6 @@ static void scale_problem(pdhg_solver_state_t *state, scaling_workspace_t *works
                                                                           rows);
     scale_matrix(state->constraint_matrix, rows, workspace->row_scale, workspace->column_scale);
     scale_matrix(state->constraint_matrix_t, columns, workspace->column_scale, workspace->row_scale);
-    if (workspace->include_quadratic)
-    {
-        const double *q_row_scale = quadratic_row_scaling(state, workspace, workspace->column_scale);
-        int q_rows = term->objective_sparse_matrix ? term->objective_sparse_matrix->num_rows : 0;
-        scale_matrix(term->objective_sparse_matrix, q_rows, q_row_scale, workspace->column_scale);
-        scale_matrix(term->objective_lowrank_matrix, term->num_rank_lowrank_obj, NULL, workspace->column_scale);
-        scale_matrix(term->objective_lowrank_matrix_t, columns, workspace->column_scale, NULL);
-    }
 }
 
 static void adjust_cones(double *scaling, const scaling_cones_t *cones, bool preserve, bool ruiz)
@@ -487,66 +457,7 @@ static void adjust_cones(double *scaling, const scaling_cones_t *cones, bool pre
             scaling, cones->blocks, cones->factor_log, preserve, ruiz);
 }
 
-static void quadratic_statistics(pdhg_solver_state_t *state,
-                                 const qp_problem_t *device_problem,
-                                 scaling_workspace_t *workspace,
-                                 bool maximum)
-{
-    int columns = state->num_variables;
-    quadratic_objective_term_t *term = state->quadratic_objective_term;
-    int rank = term->num_rank_lowrank_obj;
-    const device_sparse_matrix_csr_t *Q = term->objective_sparse_matrix;
-    if (Q)
-    {
-        /* Symmetry identifies column statistics with full row statistics. */
-        double *statistics =
-            workspace->global_column_scale ? workspace->global_column_scale : workspace->quadratic_stat;
-        if (Q->num_rows)
-            row_statistic_kernel<<<matrix_blocks(Q->num_rows), SCALING_THREADS>>>(
-                *Q, Q->num_rows, maximum, 1.0, false, statistics);
-        if (workspace->global_column_scale)
-        {
-            pdhcg_all_reduce_array(state->grid_context,
-                                   statistics,
-                                   Q->num_rows,
-                                   maximum ? PDHCG_OP_MAX : PDHCG_OP_SUM,
-                                   PDHCG_SCOPE_ROW,
-                                   0);
-            if (columns)
-                CUDA_CHECK(cudaMemcpy(workspace->quadratic_stat,
-                                      statistics + pdhcg_get_variable_start(state->grid_context),
-                                      (size_t)columns * sizeof(double),
-                                      cudaMemcpyDeviceToDevice));
-        }
-    }
-    else
-        CUDA_CHECK(cudaMemset(workspace->quadratic_stat, 0, (size_t)columns * sizeof(double)));
-    if (rank <= 0)
-        return;
-    if (term->objective_lowrank_matrix)
-        row_statistic_kernel<<<matrix_blocks(rank), SCALING_THREADS>>>(
-            *term->objective_lowrank_matrix, rank, maximum, 1.0, false, workspace->rank_stat);
-    else
-        CUDA_CHECK(cudaMemset(workspace->rank_stat, 0, (size_t)rank * sizeof(double)));
-    pdhcg_all_reduce_array(
-        state->grid_context, workspace->rank_stat, rank, maximum ? PDHCG_OP_MAX : PDHCG_OP_SUM, PDHCG_SCOPE_ROW, 0);
-    const double *weight = workspace->rank_stat;
-    const CsrComponent *D = device_problem->objective_lowrank_middle_matrix;
-    if (D && D->row_ptr && device_problem->objective_lowrank_middle_matrix_num_nonzeros > 0)
-    {
-        device_sparse_matrix_csr_t middle = {
-            rank, rank, device_problem->objective_lowrank_middle_matrix_num_nonzeros, D->row_ptr, D->col_ind, D->val};
-        absolute_matvec_kernel<<<matrix_blocks(rank), SCALING_THREADS>>>(
-            middle, rank, workspace->rank_stat, workspace->middle_weight, false);
-        weight = workspace->middle_weight;
-    }
-    if (columns && term->objective_lowrank_matrix_t)
-        absolute_matvec_kernel<<<matrix_blocks(columns), SCALING_THREADS>>>(
-            *term->objective_lowrank_matrix_t, columns, weight, workspace->quadratic_stat, true);
-}
-
 static void equilibrate(pdhg_solver_state_t *state,
-                        const qp_problem_t *device_problem,
                         scaling_workspace_t *workspace,
                         bool ruiz,
                         double alpha)
@@ -561,8 +472,7 @@ static void equilibrate(pdhg_solver_state_t *state,
                                                                           columns,
                                                                           ruiz,
                                                                           2.0 - alpha,
-                                                                          !workspace->include_quadratic &&
-                                                                              !workspace->reduce_columns,
+                                                                          !workspace->reduce_columns,
                                                                           workspace->column_scale);
     grid_context_t *grid = state->grid_context;
     if (workspace->reduce_rows)
@@ -570,16 +480,13 @@ static void equilibrate(pdhg_solver_state_t *state,
         pdhcg_all_reduce_array(
             grid, workspace->row_scale, rows, ruiz ? PDHCG_OP_MAX : PDHCG_OP_SUM, PDHCG_SCOPE_ROW, 0);
         if (rows)
-            sqrt_statistic_kernel<<<vector_blocks(rows), SCALING_THREADS>>>(workspace->row_scale, NULL, rows, ruiz);
+            sqrt_statistic_kernel<<<vector_blocks(rows), SCALING_THREADS>>>(workspace->row_scale, rows);
     }
     if (workspace->reduce_columns)
         pdhcg_all_reduce_array(
             grid, workspace->column_scale, columns, ruiz ? PDHCG_OP_MAX : PDHCG_OP_SUM, PDHCG_SCOPE_COL, 0);
-    if (workspace->include_quadratic)
-        quadratic_statistics(state, device_problem, workspace, ruiz);
-    if (columns && (workspace->include_quadratic || workspace->reduce_columns))
-        sqrt_statistic_kernel<<<vector_blocks(columns), SCALING_THREADS>>>(
-            workspace->column_scale, workspace->quadratic_stat, columns, ruiz);
+    if (columns && workspace->reduce_columns)
+        sqrt_statistic_kernel<<<vector_blocks(columns), SCALING_THREADS>>>(workspace->column_scale, columns);
     adjust_cones(workspace->row_scale, &workspace->affine_cones, workspace->preserve_cones, ruiz);
     adjust_cones(workspace->column_scale, &workspace->variable_cones, workspace->preserve_cones, ruiz);
     adjust_split_cones(workspace->row_scale, NULL, NULL, &workspace->split_affine_cones, grid, PDHCG_SCOPE_COL, ruiz);
@@ -864,7 +771,7 @@ __global__ static void bound_norm_kernel(const double *lower_bound,
         partials[gridDim.x + blockIdx.x] = objective_sum;
 }
 
-__global__ static void finalize_norm_kernel(const double *partials, int count, double *norms, bool normalize)
+__global__ static void finalize_norm_kernel(const double *partials, int count, double *norms)
 {
     __shared__ double shared[SCALING_WARPS];
     double value = 0.0;
@@ -872,14 +779,7 @@ __global__ static void finalize_norm_kernel(const double *partials, int count, d
         value += partials[blockIdx.x * count + index];
     value = block_sum(value, shared);
     if (threadIdx.x == 0)
-        norms[blockIdx.x] = normalize ? 1.0 / (sqrt(value) + 1.0) : value;
-}
-
-__global__ static void normalize_bound_norms_kernel(double *norms)
-{
-    int index = threadIdx.x;
-    if (index < 2)
-        norms[index] = 1.0 / (sqrt(norms[index]) + 1.0);
+        norms[blockIdx.x] = value;
 }
 
 __global__ static void scale_global_bounds_kernel(double *constraint_lower,
@@ -908,20 +808,7 @@ __global__ static void scale_global_bounds_kernel(double *constraint_lower,
     }
 }
 
-__global__ static void scale_matrix_values_kernel(double *values, int count, double scaling)
-{
-    int index = blockIdx.x * blockDim.x + threadIdx.x;
-    if (index < count)
-        values[index] *= scaling;
-}
-
-static void scale_matrix_values(device_sparse_matrix_csr_t *matrix, int count, double scaling)
-{
-    if (matrix && count)
-        scale_matrix_values_kernel<<<vector_blocks(count), SCALING_THREADS>>>(matrix->val, count, scaling);
-}
-
-static void scale_bounds_and_objective(pdhg_solver_state_t *state)
+static void scale_bounds_and_objective(pdhg_solver_state_t *state, const qp_problem_t *device_problem)
 {
     int rows = state->num_constraints;
     int columns = state->num_variables;
@@ -943,7 +830,7 @@ static void scale_bounds_and_objective(pdhg_solver_state_t *state)
                                                        rows,
                                                        columns,
                                                        partials);
-        finalize_norm_kernel<<<2, SCALING_THREADS>>>(partials, blocks, norms, state->grid_context == NULL);
+        finalize_norm_kernel<<<2, SCALING_THREADS>>>(partials, blocks, norms);
     }
     else
         CUDA_CHECK(cudaMemset(norms, 0, 2 * sizeof(double)));
@@ -952,10 +839,11 @@ static void scale_bounds_and_objective(pdhg_solver_state_t *state)
         /* Bounds are replicated across grid columns; the objective across rows. */
         pdhcg_all_reduce_scalar(state->grid_context, norms, PDHCG_OP_SUM, PDHCG_SCOPE_COL, true);
         pdhcg_all_reduce_scalar(state->grid_context, norms + 1, PDHCG_OP_SUM, PDHCG_SCOPE_ROW, true);
-        normalize_bound_norms_kernel<<<1, 32>>>(norms);
     }
     double factors[2];
     CUDA_CHECK(cudaMemcpy(factors, norms, sizeof(factors), cudaMemcpyDeviceToHost));
+    factors[0] = 1.0 / (sqrt(factors[0] + fixed_cone_entries_norm2(device_problem, state)) + 1.0);
+    factors[1] = 1.0 / (sqrt(factors[1]) + 1.0);
     state->constraint_bound_rescaling = factors[0];
     state->objective_vector_rescaling = factors[1];
     if (count)
@@ -1043,24 +931,17 @@ __global__ static void finalize_matrix_kernel(device_sparse_matrix_csr_t matrix,
     }
 }
 
-__global__ static void finalize_diagonal_kernel(
-    double *diagonal, const int *row_ptr, const double *variable_scale, double multiplier, int columns, int start)
+__global__ static void
+finalize_diagonal_kernel(double *diagonal, const double *variable_scale, double multiplier, int columns)
 {
     int column = blockIdx.x * blockDim.x + threadIdx.x;
     if (column >= columns)
         return;
-    int row = start + column;
-    if (row_ptr && row_ptr[row] < row_ptr[row + 1])
-    {
-        double factor = variable_scale[column];
-        diagonal[column] = apply_accumulated_scaling(diagonal[column], factor, factor, multiplier) + 1e-12;
-    }
-    else
-        diagonal[column] = 0.0;
+    double factor = variable_scale[column];
+    diagonal[column] = apply_accumulated_scaling(diagonal[column], factor, factor, multiplier);
 }
 
-static void
-finalize_quadratic(pdhg_solver_state_t *state, const qp_problem_t *device_problem, scaling_workspace_t *workspace)
+static void finalize_quadratic(pdhg_solver_state_t *state, scaling_workspace_t *workspace)
 {
     quadratic_objective_term_t *term = state->quadratic_objective_term;
     double multiplier = state->objective_vector_rescaling / state->constraint_bound_rescaling;
@@ -1069,24 +950,9 @@ finalize_quadratic(pdhg_solver_state_t *state, const qp_problem_t *device_proble
     {
         if (state->num_variables)
             finalize_diagonal_kernel<<<vector_blocks(state->num_variables), SCALING_THREADS>>>(
-                term->diagonal_objective_matrix,
-                device_problem->objective_sparse_matrix ? device_problem->objective_sparse_matrix->row_ptr : NULL,
-                state->variable_rescaling,
-                multiplier,
-                state->num_variables,
-                pdhcg_get_variable_start(state->grid_context));
+                term->diagonal_objective_matrix, state->variable_rescaling, multiplier, state->num_variables);
         return;
     }
-    if (workspace->include_quadratic)
-    {
-        scale_matrix_values(term->objective_sparse_matrix,
-                            term->objective_sparse_matrix ? term->objective_sparse_matrix->num_nonzeros : 0,
-                            multiplier);
-        int rank_nonzeros = term->objective_lowrank_matrix ? term->objective_lowrank_matrix->num_nonzeros : 0;
-        scale_matrix_values(term->objective_lowrank_matrix, rank_nonzeros, rank_multiplier);
-        scale_matrix_values(term->objective_lowrank_matrix_t, rank_nonzeros, rank_multiplier);
-    }
-    else
     {
         const double *q_row_scale = quadratic_row_scaling(state, workspace, state->variable_rescaling);
         if (term->objective_sparse_matrix && term->objective_sparse_matrix->num_rows)
@@ -1107,8 +973,6 @@ void pdhcg_device_rescale_problem(const pdhg_parameters_t *params,
 {
     int rows = state->num_constraints;
     int columns = state->num_variables;
-    quadratic_objective_term_t *term = state->quadratic_objective_term;
-    int rank = term->num_rank_lowrank_obj;
     size_t row_bytes = (size_t)rows * sizeof(double);
     size_t column_bytes = (size_t)columns * sizeof(double);
     grid_context_t *grid_context = state->grid_context;
@@ -1120,8 +984,6 @@ void pdhcg_device_rescale_problem(const pdhg_parameters_t *params,
         fill_ones_kernel<<<vector_blocks(rows), SCALING_THREADS>>>(state->constraint_rescaling, rows);
     scaling_workspace_t workspace = {};
     workspace.preserve_cones = params->use_cone_preserving_scaling;
-    workspace.include_quadratic = (params->l_inf_ruiz_iterations > 0 || params->has_pock_chambolle_alpha) &&
-        uses_linearized_non_diagonal_update(params->non_diagonal_quadratic_mode, term->quad_obj_type);
     if (equilibrating)
     {
         DEVICE_CHECK(pdhcg_device_allocate((void **)&workspace.row_scale, row_bytes));
@@ -1139,28 +1001,23 @@ void pdhcg_device_rescale_problem(const pdhg_parameters_t *params,
             workspace.split_variable_cones = upload_split_cones(&grid_context->split_cones);
             workspace.split_affine_cones = upload_split_cones(&grid_context->split_affine_cones);
         }
-        if (workspace.reduce_rows && quadratic_type_has_sparse_component(term->quad_obj_type))
+        if (workspace.reduce_rows &&
+            quadratic_type_has_sparse_component(state->quadratic_objective_term->quad_obj_type))
             DEVICE_CHECK(pdhcg_device_allocate((void **)&workspace.global_column_scale,
                                                (size_t)grid_context->global_num_variables * sizeof(double)));
     }
 #endif
-    if (workspace.include_quadratic)
-    {
-        DEVICE_CHECK(pdhcg_device_allocate((void **)&workspace.quadratic_stat, column_bytes));
-        DEVICE_CHECK(pdhcg_device_allocate((void **)&workspace.rank_stat, (size_t)rank * sizeof(double)));
-        DEVICE_CHECK(pdhcg_device_allocate((void **)&workspace.middle_weight, (size_t)rank * sizeof(double)));
-    }
     if (params->curtis_reid_iterations > 0)
         curtis_reid(state, &workspace, params->curtis_reid_iterations);
     for (int iteration = 0; iteration < params->l_inf_ruiz_iterations; ++iteration)
-        equilibrate(state, device_problem, &workspace, true, 1.0);
+        equilibrate(state, &workspace, true, 1.0);
     if (params->has_pock_chambolle_alpha)
-        equilibrate(state, device_problem, &workspace, false, params->pock_chambolle_alpha);
+        equilibrate(state, &workspace, false, params->pock_chambolle_alpha);
     state->constraint_bound_rescaling = 1.0;
     state->objective_vector_rescaling = 1.0;
     if (params->bound_objective_rescaling)
-        scale_bounds_and_objective(state);
-    finalize_quadratic(state, device_problem, &workspace);
+        scale_bounds_and_objective(state, device_problem);
+    finalize_quadratic(state, &workspace);
     char *fixed = NULL;
     if (device_problem->cones.is_fixed && columns)
     {
@@ -1183,9 +1040,6 @@ void pdhcg_device_rescale_problem(const pdhg_parameters_t *params,
     CUDA_CHECK(cudaFree(fixed));
     CUDA_CHECK(cudaFree(workspace.row_scale));
     CUDA_CHECK(cudaFree(workspace.column_scale));
-    CUDA_CHECK(cudaFree(workspace.quadratic_stat));
-    CUDA_CHECK(cudaFree(workspace.rank_stat));
-    CUDA_CHECK(cudaFree(workspace.middle_weight));
     CUDA_CHECK(cudaFree(workspace.global_column_scale));
     free_cones(&workspace.variable_cones);
     free_cones(&workspace.affine_cones);

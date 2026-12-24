@@ -90,6 +90,15 @@ def test_set_params_is_transactional() -> None:
     assert model.getParam("TimeLimit") == original_time_limit
 
 
+def test_non_diagonal_quadratic_mode_defaults_to_split() -> None:
+    assert get_default_params()["non_diagonal_quadratic_mode"] == "split"
+    model = Model(objective_vector=np.zeros(1))
+    model.setParam("NonDiagonalQuadraticMode", "inner")
+    with pytest.raises(ValueError, match="non_diagonal_quadratic_mode"):
+        model.setParam("NonDiagonalQuadraticMode", "exact")
+    assert model.getParam("NonDiagonalQuadraticMode") == "inner"
+
+
 def test_infeasible_tolerance_alias() -> None:
     model = Model(objective_vector=np.zeros(1))
 

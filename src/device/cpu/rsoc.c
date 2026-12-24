@@ -60,6 +60,7 @@ static inline void project_rotated_soc_section_serial(double *point,
     double fixed_norm2 = 0.0;
     double free_norm2 = 0.0;
     double polar_norm2 = 0.0;
+    double min_omega = DBL_MAX;
     double max_omega = 0.0;
     int free_count = 0;
     for (int slot = 0; slot < k; ++slot)
@@ -73,6 +74,7 @@ static inline void project_rotated_soc_section_serial(double *point,
             double omega = cone_section_weight(rescaling, q_diag, tau, index);
             free_norm2 += value * value;
             polar_norm2 += (omega * value) * (omega * value);
+            min_omega = fmin(min_omega, omega);
             max_omega = fmax(max_omega, omega);
             ++free_count;
         }
@@ -88,6 +90,14 @@ static inline void project_rotated_soc_section_serial(double *point,
             for (int slot = 0; slot < k; ++slot)
                 if (!is_fixed[start + slot])
                     point[start + slot] = 0.0;
+            return;
+        }
+        if (min_omega == max_omega) /* a ball */
+        {
+            double factor = sqrt(radius2 / free_norm2);
+            for (int slot = 0; slot < k; ++slot)
+                if (!is_fixed[start + slot])
+                    point[start + slot] *= factor;
             return;
         }
 
@@ -802,7 +812,7 @@ static void rsoc_diag(double *__restrict__ pdhg_primal,
 
         const double INV_SQRT2 = 0.7071067811865475;
         /* Fast path: no Q on cone slots (w_s = w_t = 1 and all w_v_i = 1) and uniform d_v = d_st.
-               This is the COMMON case for QCQP transform aux vars. Reduces to LP-style RSOC closed form. */
+               Reduces to LP-style RSOC closed form. */
         if (q_s == 0.0 && q_t == 0.0)
         {
             bool no_cone_Q = true;

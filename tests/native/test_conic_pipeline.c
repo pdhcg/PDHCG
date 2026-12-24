@@ -28,6 +28,7 @@ limitations under the License.
 static int failures, presolve_calls, postsolve_calls, release_calls;
 static int reduced_order, reduced_affine, with_qcqp, solved_in_presolve;
 static pdhcg_postsolve_status_t postsolve_outcome;
+static double recovery_error;
 
 static void check(int condition, const char *message)
 {
@@ -73,13 +74,14 @@ pdhcg_presolve_info_t *pdhcg_presolve(const qp_problem_t *original, const pdhg_p
     (void)params;
     ++presolve_calls;
     check(original->num_quadratic_constraints == 0, "QCQP is reformulated before presolve");
-    check(original->cones.num_cones == (with_qcqp ? 2 : 1) &&
+    check(original->cones.num_cones == 1 &&
           original->cones.type[0] == CONE_PSD && original->cones.v_dim[0] == (solved_in_presolve ? 2 : 3),
           "presolve receives the original PSD representation");
     if (with_qcqp)
-        check(original->num_variables == 9 && original->num_constraints == 4 &&
-              original->cones.type[1] == CONE_ROTATED_SOC && original->cones.start_idx[1] == 6,
-              "presolve receives appended QCQP variables and cone metadata");
+        check(original->num_variables == 6 && original->num_constraints == 4 &&
+              original->affine_cones.num_cones == 1 && original->affine_cones.type[0] == CONE_ROTATED_SOC &&
+              original->affine_cones.start_idx[0] == 1,
+              "presolve receives the quadratic row as an affine cone");
     pdhcg_presolve_info_t *info = calloc(1, sizeof(*info));
     info->presolve_status = PDHCG_PRESOLVE_STATUS_REDUCED;
     info->problem_solved_during_presolve = solved_in_presolve != 0;
@@ -149,13 +151,7 @@ pdhcg_postsolve_status_t pdhcg_postsolve_detailed(const pdhcg_presolve_info_t *i
     double *y = calloc((size_t)original->num_constraints, sizeof(double));
     double *rc = calloc((size_t)original->num_variables, sizeof(double));
     for (int i = 0; i < n; ++i)
-        x[(n == 1 ? 5 : 3) + i] = result->primal_solution[i];
-    if (with_qcqp)
-    {
-        x[6] = sqrt(2.0) * x[5];
-        x[7] = 100;
-        x[8] = 1;
-    }
+        x[(n == 1 ? 5 : 3) + i] = result->primal_solution[i] + recovery_error;
     free(result->primal_solution);
     free(result->dual_solution);
     free(result->reduced_cost);
@@ -164,7 +160,7 @@ pdhcg_postsolve_status_t pdhcg_postsolve_detailed(const pdhcg_presolve_info_t *i
     result->reduced_cost = rc;
     result->num_variables = original->num_variables;
     result->num_constraints = original->num_constraints;
-    return postsolve_outcome; /* PRIMAL_ONLY keeps the zero duals above. */
+    return postsolve_outcome; /* With PRIMAL_ONLY the zero duals above are only a start. */
 }
 
 int pdhcg_postsolve(const pdhcg_presolve_info_t *info, pdhcg_result_t *result, const qp_problem_t *original)
@@ -248,9 +244,6 @@ static void check_pipeline(int order, int affine, int qcqp, int early, pdhcg_pos
           "pipeline calls presolve, postsolve and cleanup exactly as required");
     if (outcome == PDHCG_POSTSOLVE_FAILED)
         check(result == NULL, "failed postsolve does not return a reduced-space result");
-    else if (outcome == PDHCG_POSTSOLVE_PRIMAL_ONLY)
-        check(result && result->termination_reason == TERMINATION_REASON_UNSPECIFIED,
-              "primal-only postsolve keeps the recovered primal but not the optimal status");
     else
         check(result && result->termination_reason == TERMINATION_REASON_OPTIMAL,
               "reduced PSD solve reaches optimality");
@@ -260,7 +253,8 @@ static void check_pipeline(int order, int affine, int qcqp, int early, pdhcg_pos
               "final result returns original dimensions after postsolve and QCQP restoration");
         for (int i = 0; i < n; ++i)
         {
-            double wanted = early ? expected(i) : (i < (order == 1 ? 5 : 3) ? 0 : expected(i - (order == 1 ? 5 : 3)));
+            int first = early ? 0 : (order == 1 ? 5 : 3);
+            double wanted = i < first ? 0 : expected(i - first) + (outcome == PDHCG_POSTSOLVE_OK ? recovery_error : 0);
             check_value(result->primal_solution[i], wanted, "final solution uses original PSD coordinates");
         }
         pdhcg_result_free(result);
@@ -280,6 +274,10 @@ int main(void)
     check_pipeline(2, 0, 0, 1, PDHCG_POSTSOLVE_OK);
     check_pipeline(2, 0, 0, 0, PDHCG_POSTSOLVE_PRIMAL_ONLY);
     check_pipeline(2, 0, 0, 0, PDHCG_POSTSOLVE_FAILED);
+    /* A solution is returned as it is recovered. Without its dual part it is a start for the original problem. */
+    recovery_error = 1e-2;
+    check_pipeline(2, 0, 0, 0, PDHCG_POSTSOLVE_OK);
+    check_pipeline(2, 0, 0, 0, PDHCG_POSTSOLVE_PRIMAL_ONLY);
     printf("conic presolve pipeline: %s\n", failures ? "FAIL" : "PASS");
     return failures ? EXIT_FAILURE : EXIT_SUCCESS;
 }

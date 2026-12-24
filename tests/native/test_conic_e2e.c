@@ -292,16 +292,49 @@ static int run_test_exp_affine_constant_row(void)
     return ok;
 }
 
+static int run_test_reduced_costs(void)
+{
+    printf("\n[Test 5] Reduced costs of x0 free and (x1, x2, x3) in K_soc, also with x1 fixed\n");
+    const double identity[] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}, c[] = {-7.0, -3.0, -4.0, 0.0};
+    matrix_desc_t Q = {.m = 4, .n = 4, .fmt = matrix_dense, .data.dense.A = identity};
+    cone_spec_t cone = {.type = CONE_STANDARD_SOC, .start_idx = 1, .v_dim = 1};
+    pdhg_parameters_t params;
+    set_default_parameters(&params);
+    params.verbose = 0;
+    params.termination_criteria.iteration_limit = 5;
+    int ok = 1;
+    for (int fixed = 0; ok && fixed < 2; ++fixed)
+    {
+        qp_problem_t *prob =
+            create_qp_problem(c, &Q, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 1, &cone, NULL, NULL, 0, NULL);
+        ok = prob && (!fixed || set_cone_fixed(prob, 0, 0, 2.0) == 0);
+        pdhcg_result_t *res = ok ? solve_qp_problem(prob, &params) : NULL;
+        ok = res != NULL;
+        /* Before convergence too: 0 for the free variable, the gradient x + c on the cone. */
+        for (int i = 0; ok && i < 4; ++i)
+        {
+            double gradient = res->primal_solution[i] + c[i];
+            ok = gradient != 0.0 && fabs(res->reduced_cost[i] - (i == 0 ? 0.0 : gradient)) <= 1e-12;
+        }
+        pdhcg_result_free(res);
+        qp_problem_free(prob);
+    }
+    printf("  %s\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 int main(void)
 {
     int p1 = run_test_standard_soc();
     int p2 = run_test_rotated_soc();
     int p3 = run_test_exp_cone();
     int p4 = run_test_exp_affine_constant_row();
+    int p5 = run_test_reduced_costs();
     printf("\n=== Summary ===\n");
     printf("Test 1 (Standard SOC): %s\n", p1 ? "PASS" : "FAIL");
     printf("Test 2 (Rotated SOC):  %s\n", p2 ? "PASS" : "FAIL");
     printf("Test 3 (Exp cone):     %s\n", p3 ? "PASS" : "FAIL");
     printf("Test 4 (Exp affine):   %s\n", p4 ? "PASS" : "FAIL");
-    return (p1 && p2 && p3 && p4) ? 0 : 1;
+    printf("Test 5 (Reduced cost): %s\n", p5 ? "PASS" : "FAIL");
+    return (p1 && p2 && p3 && p4 && p5) ? 0 : 1;
 }

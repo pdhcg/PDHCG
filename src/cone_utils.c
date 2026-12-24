@@ -198,6 +198,22 @@ void cone_blocks_clone(cone_blocks_t *dst, const cone_blocks_t *src)
     }
 }
 
+int cone_blocks_grow(cone_blocks_t *blocks, int count)
+{
+    const int first = blocks->num_cones;
+    const size_t total = (size_t)first + count;
+    blocks->start_idx = (int *)safe_realloc(blocks->start_idx, total * sizeof(int));
+    blocks->v_dim = (int *)safe_realloc(blocks->v_dim, total * sizeof(int));
+    blocks->type = (cone_type_t *)safe_realloc(blocks->type, total * sizeof(cone_type_t));
+    if (blocks->power_alpha)
+    {
+        blocks->power_alpha = (double *)safe_realloc(blocks->power_alpha, total * sizeof(double));
+        memset(blocks->power_alpha + first, 0, (size_t)count * sizeof(double));
+    }
+    blocks->num_cones = (int)total;
+    return first;
+}
+
 void cone_blocks_free(cone_blocks_t *blocks)
 {
     if (!blocks)

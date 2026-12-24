@@ -33,6 +33,8 @@ extern "C"
                                     const char *label);
     void cone_blocks_clone(cone_blocks_t *dst, const cone_blocks_t *src);
     void cone_blocks_free(cone_blocks_t *blocks);
+    /* Make room for more cones and return the index of the first. The caller fills in start, v_dim and type. */
+    int cone_blocks_grow(cone_blocks_t *blocks, int count);
 
     /* Upper bounds on the inf-norm distance from u to the cone K and to its dual
        K*, from an explicit point of the set; zero exactly on it. NAN for PSD,

@@ -252,6 +252,48 @@ static int test_optional_and_unsupported_sections(void)
     return 0;
 }
 
+static int test_section_headers_with_arguments(void)
+{
+    static const char *const headers[] = {
+        "QUADOBJ", "QSECTION", "QSECTION      COST", "QSECTION  CAP", "CSECTION  K 0.0 QUAD"};
+    for (int i = 0; i < 5; ++i)
+    {
+        char model[512];
+        snprintf(model,
+                 sizeof(model),
+                 "NAME          HEADERS\n"
+                 "ROWS\n"
+                 " N  COST\n"
+                 " L  CAP\n"
+                 "COLUMNS\n"
+                 "    X         COST                 1   CAP                  1\n"
+                 "    Y         CAP                  1\n"
+                 "RHS\n"
+                 "    RHS       CAP                  4\n"
+                 "%s\n"
+                 "    X         X                    2\n"
+                 "    X         Y                   -1\n"
+                 "ENDATA\n",
+                 headers[i]);
+        const char *path = "test_mps_parser_header_tmp.mps";
+        CHECK(write_model(path, model));
+        qp_problem_t *problem = read_mps_file(path);
+        remove(path);
+        if (i > 2)
+        {
+            CHECK(problem == NULL);
+            continue;
+        }
+        CHECK(problem != NULL);
+        const CsrComponent *Q = problem->objective_sparse_matrix;
+        CHECK(problem->objective_sparse_matrix_num_nonzeros == 3 && Q->row_ptr[1] == 2 && Q->row_ptr[2] == 3);
+        CHECK(Q->col_ind[0] == 0 && Q->col_ind[1] == 1 && Q->col_ind[2] == 0);
+        CHECK(check_close(Q->val[0], 2.0) && check_close(Q->val[1], -1.0) && check_close(Q->val[2], -1.0));
+        qp_problem_free(problem);
+    }
+    return 0;
+}
+
 static int test_repeated_qcmatrix_sections(int compressed)
 {
     /* More rows than the initial accumulator capacity exercise reallocations.
@@ -652,6 +694,7 @@ int main(void)
     CHECK(test_no_objective_row() == 0);
     CHECK(test_multiline_objective_sense() == 0);
     CHECK(test_optional_and_unsupported_sections() == 0);
+    CHECK(test_section_headers_with_arguments() == 0);
     CHECK(test_repeated_qcmatrix_sections(0) == 0);
     CHECK(test_repeated_qcmatrix_sections(1) == 0);
     CHECK(test_quadratic_constraint_entry_order() == 0);

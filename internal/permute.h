@@ -31,6 +31,9 @@ extern "C"
        dimension unchanged. Maps must be valid. Cone block metadata stays intact. */
     void permute_problem_data(qp_problem_t *qp, const int *row_perm, const int *col_perm);
 
+    /* Remove the rows with new_row < 0, none of them in an affine cone, and write the new numbers of the others. */
+    void remove_rows(qp_problem_t *qp, int *new_row);
+
     qp_problem_t *permute_problem_return_new(const qp_problem_t *qp, int *row_perm, int *col_perm);
 
     void generate_cone_aware_permutation(const qp_problem_t *qp, permute_method_t method, int block_size, int *perm);

@@ -23,7 +23,7 @@ thread configuration are documented under [devices](../devices.md).
 |---|---|---|---|---|
 | `Threads` | `num_threads` | int | 0 | [CPU thread limit](../devices.md#cpu-threads) |
 | `LogLevel` | `verbose` | int | 1 | 0: silent; 1: summary; 2: iteration details |
-| `Presolve` | `presolve` | bool | False | Enable PreFOS when built with presolve support |
+| `Presolve` | `presolve` | bool | False | Presolve with [Spruce](https://github.com/HongpeiLi/spruce), in builds with `PDHCG_COMPILE_SPRUCE=ON` |
 
 `Verbosity`, `OutputFlag`, and `LogToConsole` are also aliases for `verbose`.
 
@@ -36,7 +36,7 @@ thread configuration are documented under [devices](../devices.md).
 | `OptimalityTol` | `eps_optimal_relative` | float | 1e-4 | Relative optimality tolerance |
 | `FeasibilityTol` | `eps_feasible_relative` | float | 1e-4 | Relative feasibility tolerance |
 | `InfeasibleTol` | `eps_infeasible` | float | 1e-10 | Infeasibility certificate tolerance |
-| `TermCheckFreq` | `termination_evaluation_frequency` | int | 200 | Iterations between termination checks |
+| `TermCheckFreq` | `termination_evaluation_frequency` | int | 200 | Iterations between termination checks, denser at the start |
 | `OptimalityNorm` | `optimality_norm` | str | "linf" | Residual norm: "l2" or "linf" |
 | — | `feasibility_polishing` | bool | False | Enable feasibility polishing |
 | — | `eps_feas_polish_relative` | float | 1e-6 | Relative polishing tolerance |
@@ -52,7 +52,8 @@ thread configuration are documented under [devices](../devices.md).
 | `BoundObjRescaling` | `bound_objective_rescaling` | bool | True | Rescale bounds and objective |
 | `UseConePreservingScaling` | `use_cone_preserving_scaling` | bool | True | Use one scaling value per cone block |
 | `ReflectionCoeff` | `reflection_coefficient` | float | 1.0 | Reflection coefficient |
-| `NonDiagonalQuadraticMode` | `non_diagonal_quadratic_mode` | str | "linearized" | Non-diagonal Q update: "inner" or "linearized" |
+| `NonDiagonalQuadraticMode` | `non_diagonal_quadratic_mode` | str | "split" | Non-diagonal Q update: "split" or "inner" |
+| `ExactDualBlock` | `exact_dual_block` | bool | True | [Exact dual block](../algorithm.md#exact-dual-block) for a diagonal plus low-rank Q |
 
 ### Restarts
 
