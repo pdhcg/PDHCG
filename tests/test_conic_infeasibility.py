@@ -174,6 +174,17 @@ def test_quadratic_curvature_blocks_conic_unboundedness(solver_device, kind):
     assert_member(kind, model.X, tolerance=3e-5)
 
 
+@pytest.mark.parametrize("offset", [[1.56, 1.2, -0.3], [1.5, 1.5, -0.58]])
+def test_projection_error_is_no_ray(solver_device, offset):
+    # Near the optimum the projection onto the dual cone leaves 1e-16 of a candidate ray, which certifies nothing.
+    model = configure(Model(
+        objective_vector=[0.35], objective_matrix=np.eye(1), variable_lower_bound=[-offset[0] / 0.5],
+        affine_cone_matrix=np.array([[0.5], [0.41], [0.0]]), affine_cone_offset=offset,
+        affine_cones=ConeSpec("power", [0], power_alphas=0.56),
+    ))
+    assert_status(model, solver_device, "OPTIMAL")
+
+
 def section(kind):
     # Each fixed section is nonempty, but its support in the selected
     # coordinate is finite. The support values below follow directly from

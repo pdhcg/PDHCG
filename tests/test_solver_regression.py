@@ -108,6 +108,23 @@ def test_infeasible_lp(solver_device):
     assert model.MaxDualRayInfeas / model.DualRayObj <= 1e-6
 
 
+def test_row_met_only_at_the_bounds(solver_device):
+    # The ray of such a row has objective 0 up to rounding error, which certifies nothing.
+    rng = np.random.default_rng(0)
+    for n in [1, 2, 3, 4, 5] * 2:
+        row, upper = rng.uniform(0.1, 3, n).round(1), rng.uniform(0.1, 5, n).round(2)
+        for gap, status in [(0.0, "OPTIMAL"), (1e-5, "PRIMAL_INFEASIBLE")]:
+            model = configure(Model(
+                objective_vector=rng.normal(size=n), constraint_matrix=row[None],
+                constraint_lower_bound=[(1 + gap) * (row @ upper)],
+                variable_lower_bound=np.zeros(n), variable_upper_bound=upper,
+            ))
+            model.optimize(device=solver_device)
+            assert model.Status == status
+            if gap == 0.0:
+                np.testing.assert_allclose(model.X, upper, rtol=0, atol=1e-5)
+
+
 @pytest.mark.parametrize("tolerance", [None, 1e-12], ids=["default", "strict"])
 def test_infeasible_lp_certificate_tolerance(solver_device, tolerance):
     model = infeasible_lp()
