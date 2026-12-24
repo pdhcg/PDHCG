@@ -465,6 +465,123 @@ static int test_affine_cone(cone_type_t type, int v_dim, int length)
     return 0;
 }
 
+/* The objective, and at `rows` A x or, on affine cones, F x + g. */
+static double evaluate(const qp_problem_t *problem, const double *x, double *rows)
+{
+    const CsrComponent *Q = problem->objective_sparse_matrix, *R = problem->objective_lowrank_matrix;
+    const CsrComponent *A = problem->constraint_matrix, *M = problem->objective_lowrank_middle_matrix;
+    double value = problem->objective_constant;
+    for (int i = 0; i < problem->num_variables; ++i)
+    {
+        value += problem->objective_vector[i] * x[i];
+        for (int k = Q->row_ptr[i]; k < Q->row_ptr[i + 1]; ++k)
+            value += 0.5 * x[i] * Q->val[k] * x[Q->col_ind[k]];
+    }
+    for (int i = 0; i < problem->num_rank_lowrank_obj; ++i)
+    {
+        double product = 0.0;
+        for (int k = R->row_ptr[i]; k < R->row_ptr[i + 1]; ++k)
+            product += R->val[k] * x[R->col_ind[k]];
+        value += 0.5 * M->val[i] * product * product;
+    }
+    for (int i = 0; i < problem->num_constraints; ++i)
+    {
+        rows[i] = problem->affine_cone_offset[i];
+        for (int k = A->row_ptr[i]; k < A->row_ptr[i + 1]; ++k)
+            rows[i] += A->val[k] * x[A->col_ind[k]];
+    }
+    return value;
+}
+
+/* Bounds of 1e9 against sides of 1 with every kind of term. The problem that presolve returns must have the objective
+   and the distances to the sides of the given one. */
+static int test_shift_to_bounds(void)
+{
+    enum
+    {
+        N = 4,
+        LINEAR = 2,
+        AFFINE = 3
+    };
+    const double q[] = {3, 1, 0, 0, 1, 4, -1, 0, 0, -1, 2, 1, 0, 0, 1, 3}, r[] = {1, -2, 1, 1}, middle[] = {0.5};
+    const double c[] = {2, -1, 3, 1}, a[] = {1, 1, 1, -1, 2, 3, -1, 1}, sides[] = {1, 0, 1, INFINITY};
+    const double f[] = {1, 2, 0, 1, 0, 1, 1, -1, 2, 0, 1, 1}, g[] = {1, -2, 0.5}, constant = 7.0;
+    const double lower[] = {1e9, -2e9, 0, -INFINITY}, upper[] = {3e9, -1e9, INFINITY, INFINITY};
+    matrix_desc_t Q = {.m = N, .n = N, .fmt = matrix_dense, .data.dense.A = q};
+    matrix_desc_t R = {.m = 1, .n = N, .fmt = matrix_dense, .data.dense.A = r};
+    matrix_desc_t M = {.m = 1, .n = 1, .fmt = matrix_dense, .data.dense.A = middle};
+    matrix_desc_t A = {.m = LINEAR, .n = N, .fmt = matrix_dense, .data.dense.A = a};
+    matrix_desc_t F = {.m = AFFINE, .n = N, .fmt = matrix_dense, .data.dense.A = f};
+    const cone_spec_t cone = {.type = CONE_STANDARD_SOC, .start_idx = 0, .v_dim = AFFINE - 2};
+    qp_problem_t *problem =
+        create_qp_problem(c, &Q, &R, &M, &A, sides, sides + 2, lower, upper, &constant, 0, NULL, &F, g, 1, &cone);
+    CHECK(problem != NULL);
+    pdhg_parameters_t parameters = quiet_parameters();
+    pdhcg_presolve_info_t *info = pdhcg_presolve(problem, &parameters);
+    CHECK(info != NULL && info->reduced_problem != NULL && info->shift != NULL);
+    const qp_problem_t *reduced = info->reduced_problem;
+    CHECK(reduced->num_variables == N && reduced->num_constraints == LINEAR + AFFINE);
+    CHECK(reduced->variable_lower_bound[0] == 0.0 && reduced->variable_upper_bound[1] == 0.0);
+
+    const double z[] = {3e8, -2e8, 1e8, 7e8};
+    double rows[LINEAR + AFFINE], reduced_rows[LINEAR + AFFINE];
+    pdhcg_result_t result = {0};
+    result.primal_solution = (double *)calloc(N, sizeof(double));
+    result.reduced_cost = (double *)calloc(N, sizeof(double));
+    result.dual_solution = (double *)calloc(LINEAR + AFFINE, sizeof(double));
+    memcpy(result.primal_solution, z, sizeof(z));
+    double reduced_value = evaluate(reduced, z, reduced_rows);
+    CHECK(pdhcg_postsolve(info, &result, problem));
+    double value = evaluate(problem, result.primal_solution, rows);
+    CHECK(result.primal_solution[0] == 1.3e9 && result.primal_solution[1] == -1.2e9);
+    CHECK(result.primal_solution[2] == 1e8 && result.primal_solution[3] == 7e8);
+    CHECK(fabs(value - reduced_value) <= 1e-13 * fabs(value));
+    for (int i = 0; i < LINEAR + AFFINE; ++i)
+    {
+        double side = i < LINEAR ? problem->constraint_lower_bound[i] : 0.0;
+        double reduced_side = i < LINEAR ? reduced->constraint_lower_bound[i] : 0.0;
+        CHECK(fabs((rows[i] - side) - (reduced_rows[i] - reduced_side)) <= 1e-5);
+    }
+    free(result.primal_solution);
+    free(result.dual_solution);
+    free(result.reduced_cost);
+    pdhcg_presolve_info_free(info);
+    qp_problem_free(problem);
+    return 0;
+}
+
+/* min |x - target|^2 / (2 unit) with x0 = x1 + x2 and bounds around the solution. With a unit of 1e9 doubles are too
+   coarse for a row whose right-hand side is 0. */
+static int test_large_solution(double unit, bool shifted)
+{
+    const double target[] = {5.5, 3.2, 1.5}, expected[] = {157.0 / 30, 52.0 / 15, 53.0 / 30}, a[] = {1, -1, -1};
+    const double zero[] = {0.0}, lower[] = {5 * unit, 3 * unit, unit};
+    double q[9] = {0}, c[3];
+    for (int j = 0; j < 3; ++j)
+    {
+        q[4 * j] = 1.0 / unit;
+        c[j] = -target[j];
+    }
+    matrix_desc_t Q = {.m = 3, .n = 3, .fmt = matrix_dense, .data.dense.A = q};
+    matrix_desc_t A = {.m = 1, .n = 3, .fmt = matrix_dense, .data.dense.A = a};
+    qp_problem_t *problem =
+        create_qp_problem(c, &Q, NULL, NULL, &A, zero, zero, lower, NULL, NULL, 0, NULL, NULL, NULL, 0, NULL);
+    CHECK(problem != NULL);
+    pdhg_parameters_t parameters = presolve_parameters();
+    parameters.termination_criteria.eps_optimal_relative = 1e-8;
+    parameters.termination_criteria.eps_feasible_relative = 1e-8;
+    pdhcg_presolve_info_t *info = pdhcg_presolve(problem, &parameters);
+    CHECK(info != NULL && (info->shift != NULL) == shifted);
+    pdhcg_presolve_info_free(info);
+    pdhcg_result_t *result = solve_qp_problem(problem, &parameters);
+    CHECK(result != NULL && result->termination_reason == TERMINATION_REASON_OPTIMAL);
+    for (int j = 0; j < 3; ++j)
+        CHECK(fabs(result->primal_solution[j] / unit - expected[j]) < 1e-7);
+    pdhcg_result_free(result);
+    qp_problem_free(problem);
+    return 0;
+}
+
 int main(void)
 {
     if (!pdhcg_presolve_available())
@@ -513,6 +630,10 @@ int main(void)
     if (test_affine_cone(CONE_STANDARD_SOC, 2, 4) || test_affine_cone(CONE_ROTATED_SOC, 2, 4) ||
         test_affine_cone(CONE_EXPONENTIAL, 1, 3) || test_affine_cone(CONE_POWER, 1, 3) ||
         test_affine_cone(CONE_PSD, 3, 6))
+        return 1;
+    printf("shift to the bounds...\n");
+    fflush(stdout);
+    if (test_shift_to_bounds() || test_large_solution(1.0, false) || test_large_solution(1e9, true))
         return 1;
     printf("Spruce integration tests passed.\n");
     return 0;

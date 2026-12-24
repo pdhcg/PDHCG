@@ -301,6 +301,16 @@ off.
 With [`Presolve`](python/parameters.md#execution-and-logging), the stopping test
 and the reported residuals refer to the presolved problem.
 
+The residual of the rows is relative to their bounds. When $x$ is much larger,
+rounding errors can keep it above the tolerance. Presolve then solves for
+$\tilde x=x-r$, where $r$ is the point of $[\ell_v,u_v]$ nearest 0, and the
+residual is relative to the shifted bounds:
+
+$$
+\ell_c-Ar\le A\tilde x\le u_c-Ar,\qquad
+\ell_v-r\le\tilde x\le u_v-r.
+$$
+
 ## Cone-preserving scaling
 
 The default scaling broadcasts one positive scale over each variable or affine

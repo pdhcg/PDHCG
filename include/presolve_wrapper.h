@@ -43,6 +43,7 @@ extern "C"
         qp_problem_t *reduced_problem;
         int *position;        /* in reduced_problem, of each column the presolver kept */
         int *affine_position; /* the same for the rows of its affine cones, after the linear ones */
+        double *shift;        /* to add to the reduced solution at each of those columns; NULL without one */
         int num_reduced_variables;
         int num_reduced_constraints;
         int num_reduced_affine_rows;

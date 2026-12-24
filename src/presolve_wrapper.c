@@ -23,6 +23,7 @@ limitations under the License.
 
 #ifdef PDHCG_WITH_SPRUCE
 
+#include <float.h>
 #include <limits.h>
 #include <math.h>
 #include <spruce/spruce.h>
@@ -491,6 +492,88 @@ static qp_problem_t *build_reduced(const SpruceProblem *reduced, int *position, 
     return problem;
 }
 
+/* Row i of the matrix times x; *size grows to the sum of the magnitudes of the terms. */
+static double row_times(const SpruceSparse *matrix, int i, const double *x, double *size)
+{
+    double sum = 0.0, magnitude = 0.0;
+    for (int64_t k = matrix->row_start[i]; k < matrix->row_start[i + 1]; ++k)
+    {
+        double term = matrix->val[k] * x[matrix->col[k]];
+        sum += term;
+        magnitude += fabs(term);
+    }
+    *size = fmax(*size, magnitude);
+    return sum;
+}
+
+/* The rows are measured against their right-hand side, so when x is much larger, rounding errors can keep them from the
+   tolerance. Then `shifted`, empty before, becomes the problem in z = x - r, with r the point of the bounds nearest 0,
+   and r is returned. Otherwise it becomes the problem as it is, and NULL is returned. */
+static double *shift_to_bounds(const SpruceProblem *problem, double tolerance, spruce_input_t *shifted)
+{
+    const SpruceSparse *A = &problem->A, *G = &problem->G, *Q = &problem->Q, *R = &problem->R;
+    size_t n = (size_t)problem->n, m = (size_t)A->rows;
+    shifted->problem = *problem;
+
+    double *r = (double *)safe_malloc((n + 1) * sizeof(double));
+    for (size_t j = 0; j < n; ++j)
+        r[j] = fmax(problem->col_lower[j], fmin(0.0, problem->col_upper[j]));
+
+    double *sides = (double *)own(shifted, 2 * m, sizeof(double));
+    double *offset = (double *)own(shifted, (size_t)G->rows, sizeof(double));
+    double largest_row = 0.0, largest_side = 0.0;
+    for (size_t i = 0; i < m; ++i)
+    {
+        double product = row_times(A, (int)i, r, &largest_row);
+        double lower = problem->row_lower[i], upper = problem->row_upper[i];
+        sides[i] = lower - product;
+        sides[m + i] = upper - product;
+        largest_side =
+            fmax(largest_side, fmax(isfinite(lower) ? fabs(lower) : 0.0, isfinite(upper) ? fabs(upper) : 0.0));
+    }
+    for (int i = 0; i < G->rows; ++i)
+    {
+        offset[i] = problem->h[i] + row_times(G, i, r, &largest_row);
+        largest_side = fmax(largest_side, fabs(problem->h[i]));
+    }
+    if (500.0 * DBL_EPSILON * largest_row <= tolerance * (1.0 + largest_side))
+    {
+        free(r);
+        return NULL;
+    }
+
+    double *objective = (double *)own(shifted, n, sizeof(double)); /* H r first, then c + H r */
+    double *bounds = (double *)own(shifted, 2 * n, sizeof(double));
+    for (int i = 0; i < Q->rows; ++i)
+        for (int64_t k = Q->row_start[i]; k < Q->row_start[i + 1]; ++k)
+        {
+            int j = Q->col[k];
+            objective[i] += Q->val[k] * r[j];
+            if (j != i)
+                objective[j] += Q->val[k] * r[i];
+        }
+    for (int i = 0; i < R->rows; ++i)
+    {
+        double weight = problem->D[i] * row_times(R, i, r, &largest_row);
+        for (int64_t k = R->row_start[i]; k < R->row_start[i + 1]; ++k)
+            objective[R->col[k]] += weight * R->val[k];
+    }
+    for (size_t j = 0; j < n; ++j)
+    {
+        shifted->problem.c0 += (problem->c[j] + 0.5 * objective[j]) * r[j];
+        objective[j] += problem->c[j];
+        bounds[j] = problem->col_lower[j] - r[j];
+        bounds[n + j] = problem->col_upper[j] - r[j];
+    }
+    shifted->problem.c = objective;
+    shifted->problem.col_lower = bounds;
+    shifted->problem.col_upper = bounds + n;
+    shifted->problem.row_lower = sides;
+    shifted->problem.row_upper = sides + m;
+    shifted->problem.h = offset;
+    return r;
+}
+
 const char *pdhcg_get_presolve_status_str(int status)
 {
     static const char *const names[] = {[PDHCG_PRESOLVE_STATUS_UNCHANGED] = "UNCHANGED",
@@ -530,6 +613,9 @@ pdhcg_presolve_info_t *pdhcg_presolve(const qp_problem_t *original_problem, cons
     if (status == SPRUCE_OK)
         status = spruce_presolve(presolver);
     info->presolver = presolver;
+    spruce_input_t shifted = {0};
+    if (status == SPRUCE_OK)
+        info->shift = shift_to_bounds(spruce_reduced(presolver), info->postsolve_tolerance, &shifted);
 
     double records = 0.0;
     if (status == SPRUCE_INFEASIBLE || status == SPRUCE_UNBOUNDED_OR_INFEASIBLE)
@@ -538,9 +624,10 @@ pdhcg_presolve_info_t *pdhcg_presolve(const qp_problem_t *original_problem, cons
                                                             : PDHCG_PRESOLVE_STATUS_DUAL_INFEASIBLE;
         info->problem_solved_during_presolve = true;
     }
-    else if (status == SPRUCE_OK && spruce_stat(presolver, "records", &records) == SPRUCE_OK && records > 0.0)
+    else if (status == SPRUCE_OK && spruce_stat(presolver, "records", &records) == SPRUCE_OK &&
+             (records > 0.0 || info->shift))
     {
-        const SpruceProblem *reduced = spruce_reduced(presolver);
+        const SpruceProblem *reduced = &shifted.problem;
         info->presolve_status = PDHCG_PRESOLVE_STATUS_REDUCED;
         info->num_reduced_variables = reduced->n;
         info->num_reduced_constraints = reduced->A.rows + reduced->G.rows;
@@ -558,6 +645,7 @@ pdhcg_presolve_info_t *pdhcg_presolve(const qp_problem_t *original_problem, cons
         }
         spruce_release_reduced(presolver);
     }
+    free_input(&shifted);
     if (status != SPRUCE_OK && !info->problem_solved_during_presolve)
     {
         if (verbose > 0)
@@ -578,6 +666,8 @@ pdhcg_presolve_info_t *pdhcg_presolve(const qp_problem_t *original_problem, cons
                    info->num_reduced_constraints,
                    info->num_reduced_variables,
                    info->num_reduced_nonzeros);
+        if (info->shift)
+            printf("  %-15s : by the point of the bounds nearest 0\n", "shift");
     }
     return info;
 }
@@ -639,7 +729,7 @@ pdhcg_postsolve_status_t pdhcg_postsolve_detailed(const pdhcg_presolve_info_t *i
     double *reduced_z = reduced + n, *reduced_y = reduced_z + n;
     for (int j = 0; j < n; ++j)
     {
-        reduced[j] = result->primal_solution[info->position[j]];
+        reduced[j] = result->primal_solution[info->position[j]] + (info->shift ? info->shift[j] : 0.0);
         reduced_z[j] = -result->reduced_cost[info->position[j]];
     }
     for (int i = 0; i < m; ++i)
@@ -702,6 +792,7 @@ void pdhcg_presolve_info_free(pdhcg_presolve_info_t *info)
     spruce_free((SprucePresolver *)info->presolver);
     free(info->position);
     free(info->affine_position);
+    free(info->shift);
     free(info);
 }
 
