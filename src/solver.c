@@ -203,17 +203,15 @@ pdhcg_result_t *optimize(const pdhg_parameters_t *input_params, const qp_problem
             pdhcg_result_free(result);
             result = NULL;
         }
-        else if (result->termination_reason != TERMINATION_REASON_PRIMAL_INFEASIBLE &&
-                 result->termination_reason != TERMINATION_REASON_DUAL_INFEASIBLE)
+        else if (postsolve == PDHCG_POSTSOLVE_PRIMAL_ONLY && result->termination_reason == TERMINATION_REASON_OPTIMAL)
         {
-            /* The recovered point can miss the tolerances of the original problem, or have no dual part. */
-            if (postsolve == PDHCG_POSTSOLVE_PRIMAL_ONLY)
-                result->termination_reason = TERMINATION_REASON_UNSPECIFIED;
+            /* The dual solution has to come from the original problem. */
+            result->termination_reason = TERMINATION_REASON_UNSPECIFIED;
             qp_problem_t resumed;
             pdhg_parameters_t remaining;
             pdhcg_resume_problem(result, original_problem, params, &resumed, &remaining);
             if (params->verbose > 1)
-                printf("Checking the recovered solution on the original problem...\n");
+                printf("Going on with the original problem...\n");
             result = pdhcg_join_results(result, solve_model(&remaining, &resumed));
         }
     }

@@ -506,17 +506,15 @@ pdhcg_result_t *distributed_optimize(const pdhg_parameters_t *params, const qp_p
             pdhcg_result_free(result);
             result = NULL;
         }
-        else if (result->termination_reason != TERMINATION_REASON_PRIMAL_INFEASIBLE &&
-                 result->termination_reason != TERMINATION_REASON_DUAL_INFEASIBLE)
+        else if (postsolve == PDHCG_POSTSOLVE_PRIMAL_ONLY && result->termination_reason == TERMINATION_REASON_OPTIMAL)
         {
             /* As in optimize(). */
-            if (postsolve == PDHCG_POSTSOLVE_PRIMAL_ONLY)
-                result->termination_reason = TERMINATION_REASON_UNSPECIFIED;
+            result->termination_reason = TERMINATION_REASON_UNSPECIFIED;
             resume = 1;
             pdhcg_resume_problem(result, original_problem, &sub_params, &resumed, &remaining);
             remaining.verbose = params->verbose > 1 ? params->verbose : 0; /* the header is out already */
             if (params->verbose > 1)
-                printf("Checking the recovered solution on the original problem...\n");
+                printf("Going on with the original problem...\n");
         }
     }
     MPI_Bcast(&resume, 1, MPI_INT, 0, grid_context.comm_global);

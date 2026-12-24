@@ -296,6 +296,11 @@ factorized again.
 [`ExactDualBlock`](python/parameters.md#scaling-and-quadratic-updates) turns this
 off.
 
+## Presolve
+
+With [`Presolve`](python/parameters.md#execution-and-logging), the stopping test
+and the reported residuals refer to the presolved problem.
+
 ## Cone-preserving scaling
 
 The default scaling broadcasts one positive scale over each variable or affine

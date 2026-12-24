@@ -258,7 +258,8 @@ static void check_pipeline(int order, int affine, int qcqp, int early, pdhcg_pos
               "final result returns original dimensions after postsolve and QCQP restoration");
         for (int i = 0; i < n; ++i)
         {
-            double wanted = early ? expected(i) : (i < (order == 1 ? 5 : 3) ? 0 : expected(i - (order == 1 ? 5 : 3)));
+            int first = early ? 0 : (order == 1 ? 5 : 3);
+            double wanted = i < first ? 0 : expected(i - first) + (outcome == PDHCG_POSTSOLVE_OK ? recovery_error : 0);
             check_value(result->primal_solution[i], wanted, "final solution uses original PSD coordinates");
         }
         pdhcg_result_free(result);
@@ -278,10 +279,10 @@ int main(void)
     check_pipeline(2, 0, 0, 1, PDHCG_POSTSOLVE_OK);
     check_pipeline(2, 0, 0, 0, PDHCG_POSTSOLVE_PRIMAL_ONLY);
     check_pipeline(2, 0, 0, 0, PDHCG_POSTSOLVE_FAILED);
-    /* A recovered point that misses the tolerances is only a start for the original problem. */
+    /* A solution is returned as it is recovered. Without its dual part it is a start for the original problem. */
     recovery_error = 1e-2;
-    check_pipeline(1, 0, 0, 0, PDHCG_POSTSOLVE_OK);
     check_pipeline(2, 0, 0, 0, PDHCG_POSTSOLVE_OK);
+    check_pipeline(2, 0, 0, 0, PDHCG_POSTSOLVE_PRIMAL_ONLY);
     printf("conic presolve pipeline: %s\n", failures ? "FAIL" : "PASS");
     return failures ? EXIT_FAILURE : EXIT_SUCCESS;
 }
