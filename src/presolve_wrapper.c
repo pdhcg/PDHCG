@@ -572,6 +572,16 @@ static double *shift_to_bounds(const SpruceProblem *problem, double tolerance, s
     return r;
 }
 
+/* Without columns the affine cones that are left hold constants. */
+static bool constants_in_cones(const SpruceProblem *problem, double tolerance)
+{
+    const double none = 0.0;
+    const SprucePointView point = {.x = &none};
+    SpruceResiduals residuals;
+    return spruce_evaluate(problem, SPRUCE_PRIMAL, &point, &residuals) == SPRUCE_OK &&
+        residuals.primal_residual <= tolerance;
+}
+
 const char *pdhcg_get_presolve_status_str(int status)
 {
     static const char *const names[] = {[PDHCG_PRESOLVE_STATUS_UNCHANGED] = "UNCHANGED",
@@ -633,14 +643,16 @@ pdhcg_presolve_info_t *pdhcg_presolve(const qp_problem_t *original_problem, cons
         info->num_reduced_nonzeros = (int)(reduced->A.nnz + reduced->G.nnz);
         info->objective_constant = reduced->c0;
         info->problem_solved_during_presolve = reduced->n == 0;
+        info->affine_position = (int *)safe_calloc((size_t)reduced->G.rows + 1, sizeof(int));
         if (reduced->n > 0)
         {
             info->position = (int *)safe_malloc((size_t)reduced->n * sizeof(int));
-            info->affine_position = (int *)safe_malloc(((size_t)reduced->G.rows + 1) * sizeof(int));
             info->reduced_problem = build_reduced(reduced, info->position, info->affine_position);
             if (!info->reduced_problem)
                 status = SPRUCE_INVALID;
         }
+        else if (!constants_in_cones(reduced, info->postsolve_tolerance))
+            info->presolve_status = PDHCG_PRESOLVE_STATUS_PRIMAL_INFEASIBLE;
         spruce_release_reduced(presolver);
     }
     free_input(&shifted);
@@ -693,6 +705,7 @@ pdhcg_result_t *pdhcg_create_result_from_presolve(const pdhcg_presolve_info_t *i
     if (info->presolve_status == PDHCG_PRESOLVE_STATUS_REDUCED)
     {
         result->primal_objective_value = result->dual_objective_value = info->objective_constant;
+        result->dual_solution = (double *)safe_calloc((size_t)info->num_reduced_constraints + 1, sizeof(double));
         result->termination_reason = pdhcg_postsolve(info, result, original_problem) ? TERMINATION_REASON_OPTIMAL
                                                                                      : TERMINATION_REASON_UNSPECIFIED;
         return result;

@@ -582,6 +582,28 @@ static int test_large_solution(double unit, bool shifted)
     return 0;
 }
 
+/* x = 1 and |(x, 0.5)| <= t for a constant t: presolve removes the variable, and constants are left in the cone. */
+static int test_constant_cone(double t, termination_reason_t expected)
+{
+    const double q[] = {1.0}, f[] = {1.0, 0.0, 0.0}, g[] = {0.0, 0.5, t}, one[] = {1.0};
+    matrix_desc_t Q = {.m = 1, .n = 1, .fmt = matrix_dense, .data.dense.A = q};
+    matrix_desc_t F = {.m = 3, .n = 1, .fmt = matrix_dense, .data.dense.A = f};
+    const cone_spec_t cone = {.type = CONE_STANDARD_SOC, .start_idx = 0, .v_dim = 1};
+    qp_problem_t *problem =
+        create_qp_problem(NULL, &Q, NULL, NULL, NULL, NULL, NULL, one, one, NULL, 0, NULL, &F, g, 1, &cone);
+    CHECK(problem != NULL);
+    pdhg_parameters_t parameters = presolve_parameters();
+    pdhcg_result_t *result = solve_qp_problem(problem, &parameters);
+    CHECK(result != NULL && result->termination_reason == expected);
+    CHECK(result->num_reduced_variables == 0 && result->num_reduced_constraints == 3);
+    CHECK(result->primal_solution != NULL && result->dual_solution != NULL && result->reduced_cost != NULL);
+    if (expected == TERMINATION_REASON_OPTIMAL)
+        CHECK(result->primal_solution[0] == 1.0 && result->primal_objective_value == 0.5);
+    pdhcg_result_free(result);
+    qp_problem_free(problem);
+    return 0;
+}
+
 /* min 0.5 |X|^2 + <C, X> over PSD3 with X00 = 0, which presolve turns into PSD2: X01 and X02 vanish too. Their costs,
    along an eigenvector of the solution, decide whether the PSD3 cone has a multiplier or only its face. */
 static int test_cone_face(bool attained)
@@ -662,6 +684,11 @@ int main(void)
     if (test_affine_cone(CONE_STANDARD_SOC, 2, 4) || test_affine_cone(CONE_ROTATED_SOC, 2, 4) ||
         test_affine_cone(CONE_EXPONENTIAL, 1, 3) || test_affine_cone(CONE_POWER, 1, 3) ||
         test_affine_cone(CONE_PSD, 3, 6))
+        return 1;
+    printf("constant cones...\n");
+    fflush(stdout);
+    if (test_constant_cone(1.2, TERMINATION_REASON_OPTIMAL) ||
+        test_constant_cone(1.1, TERMINATION_REASON_PRIMAL_INFEASIBLE))
         return 1;
     printf("face of a cone...\n");
     fflush(stdout);
