@@ -64,6 +64,7 @@ __device__ static inline void project_rotated_soc_section_serial(double *point,
     double fixed_norm2 = 0.0;
     double free_norm2 = 0.0;
     double polar_norm2 = 0.0;
+    double min_omega = DBL_MAX;
     double max_omega = 0.0;
     int free_count = 0;
     for (int slot = 0; slot < k; ++slot)
@@ -77,6 +78,7 @@ __device__ static inline void project_rotated_soc_section_serial(double *point,
             double omega = cone_section_weight(rescaling, q_diag, tau, index);
             free_norm2 += value * value;
             polar_norm2 += (omega * value) * (omega * value);
+            min_omega = fmin(min_omega, omega);
             max_omega = fmax(max_omega, omega);
             ++free_count;
         }
@@ -92,6 +94,14 @@ __device__ static inline void project_rotated_soc_section_serial(double *point,
             for (int slot = 0; slot < k; ++slot)
                 if (!is_fixed[start + slot])
                     point[start + slot] = 0.0;
+            return;
+        }
+        if (min_omega == max_omega) /* a ball */
+        {
+            double factor = sqrt(radius2 / free_norm2);
+            for (int slot = 0; slot < k; ++slot)
+                if (!is_fixed[start + slot])
+                    point[start + slot] *= factor;
             return;
         }
 

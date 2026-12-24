@@ -296,6 +296,23 @@ static int check_soc_section(cone_type_t type, cone_proj_method_t method, double
     return pass;
 }
 
+/* With its last entries fixed the section is a ball; equal weights only shorten v = (2, 3, 6) from 7 to the radius 3.5. */
+static int check_ball_section(cone_type_t type, cone_proj_method_t method, double magnitude)
+{
+    const double scaling[] = {2.0, 2.0, 2.0, 1.0, 4.0}, q[] = {0.3, 0.3, 0.3, 5.0, 7.0};
+    const char fixed[] = {0, 0, 0, 1, 1};
+    const double s = type == CONE_ROTATED_SOC ? 3.5 * magnitude : 0.0;
+    const double t = type == CONE_ROTATED_SOC ? 1.75 * magnitude : 3.5 * magnitude;
+    const double input[] = {2.0 * magnitude, 3.0 * magnitude, 6.0 * magnitude, s, t};
+    const double expected[] = {magnitude, 1.5 * magnitude, 3.0 * magnitude, s, t};
+    int pass = 1;
+    for (int diagonal = 0; diagonal < 2; ++diagonal)
+        for (int inside = 0; inside < 2; ++inside)
+            pass &= check_known_projection(type, method, 5, inside ? expected : input, scaling, diagonal ? q : NULL,
+                                            expected, fixed, 0.0, 0.2, 1e-12);
+    return pass;
+}
+
 static int check_near_pole_section(cone_type_t type, cone_proj_method_t method, double magnitude)
 {
     const double scaling[] = {1.0, 1.0, 1.0, 1.0}, q[] = {0.3, 0.3, 0.3, 0.3};
@@ -360,6 +377,7 @@ int main(void)
             for (int type = 0; type < 2; ++type)
             {
                 pass &= check_soc_section(types[type], methods[method], section_scales[scale]);
+                pass &= check_ball_section(types[type], methods[method], section_scales[scale]);
                 pass &= check_near_pole_section(types[type], methods[method], magnitudes[scale]);
             }
     }

@@ -728,6 +728,26 @@ static void initialize_cone_runtime(pdhg_solver_state_t *state, const qp_problem
                               working_problem->constraint_upper_bound);
 }
 
+double fixed_cone_entries_norm2(const qp_problem_t *device_problem, const pdhg_solver_state_t *state)
+{
+    double norm2 = 0.0;
+    if (device_problem->cones.is_fixed && device_problem->primal_start && state->num_variables > 0)
+    {
+        size_t bytes = (size_t)state->num_variables * sizeof(double);
+        double *value = (double *)safe_malloc(bytes);
+        double *scale = (double *)safe_malloc(bytes);
+        DEVICE_CHECK(pdhcg_device_copy(value, device_problem->primal_start, bytes, PDHCG_COPY_DEVICE_TO_HOST));
+        DEVICE_CHECK(pdhcg_device_copy(scale, state->variable_rescaling, bytes, PDHCG_COPY_DEVICE_TO_HOST));
+        for (int j = 0; j < state->num_variables; ++j)
+            if (device_problem->cones.is_fixed[j])
+                norm2 += value[j] * scale[j] * value[j] * scale[j];
+        free(value);
+        free(scale);
+    }
+    pdhcg_all_reduce_scalar(state->grid_context, &norm2, PDHCG_OP_SUM, PDHCG_SCOPE_ROW, false);
+    return norm2;
+}
+
 pdhg_solver_state_t *initialize_solver_state(const pdhg_parameters_t *params,
                                              const qp_problem_t *working_problem,
                                              const qp_problem_t *device_problem,

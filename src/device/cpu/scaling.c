@@ -548,9 +548,9 @@ static void pock_chambolle_rescaling(pdhg_solver_state_t *state,
     free(var_rescale);
 }
 
-static void bound_obj_rescaling(pdhg_solver_state_t *state)
+static void bound_obj_rescaling(pdhg_solver_state_t *state, const qp_problem_t *device_problem)
 {
-    double b_norm_sq = 0.0;
+    double b_norm_sq = fixed_cone_entries_norm2(device_problem, state);
     for (int i = 0; i < state->num_constraints; ++i)
     {
         if (isfinite(state->constraint_lower_bound[i]) &&
@@ -632,7 +632,7 @@ void pdhcg_device_rescale_problem(const pdhg_parameters_t *params,
     }
     if (params->bound_objective_rescaling)
     {
-        bound_obj_rescaling(state);
+        bound_obj_rescaling(state, device_problem);
     }
     else
     {

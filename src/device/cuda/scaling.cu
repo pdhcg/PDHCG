@@ -771,7 +771,7 @@ __global__ static void bound_norm_kernel(const double *lower_bound,
         partials[gridDim.x + blockIdx.x] = objective_sum;
 }
 
-__global__ static void finalize_norm_kernel(const double *partials, int count, double *norms, bool normalize)
+__global__ static void finalize_norm_kernel(const double *partials, int count, double *norms)
 {
     __shared__ double shared[SCALING_WARPS];
     double value = 0.0;
@@ -779,14 +779,7 @@ __global__ static void finalize_norm_kernel(const double *partials, int count, d
         value += partials[blockIdx.x * count + index];
     value = block_sum(value, shared);
     if (threadIdx.x == 0)
-        norms[blockIdx.x] = normalize ? 1.0 / (sqrt(value) + 1.0) : value;
-}
-
-__global__ static void normalize_bound_norms_kernel(double *norms)
-{
-    int index = threadIdx.x;
-    if (index < 2)
-        norms[index] = 1.0 / (sqrt(norms[index]) + 1.0);
+        norms[blockIdx.x] = value;
 }
 
 __global__ static void scale_global_bounds_kernel(double *constraint_lower,
@@ -815,7 +808,7 @@ __global__ static void scale_global_bounds_kernel(double *constraint_lower,
     }
 }
 
-static void scale_bounds_and_objective(pdhg_solver_state_t *state)
+static void scale_bounds_and_objective(pdhg_solver_state_t *state, const qp_problem_t *device_problem)
 {
     int rows = state->num_constraints;
     int columns = state->num_variables;
@@ -837,7 +830,7 @@ static void scale_bounds_and_objective(pdhg_solver_state_t *state)
                                                        rows,
                                                        columns,
                                                        partials);
-        finalize_norm_kernel<<<2, SCALING_THREADS>>>(partials, blocks, norms, state->grid_context == NULL);
+        finalize_norm_kernel<<<2, SCALING_THREADS>>>(partials, blocks, norms);
     }
     else
         CUDA_CHECK(cudaMemset(norms, 0, 2 * sizeof(double)));
@@ -846,10 +839,11 @@ static void scale_bounds_and_objective(pdhg_solver_state_t *state)
         /* Bounds are replicated across grid columns; the objective across rows. */
         pdhcg_all_reduce_scalar(state->grid_context, norms, PDHCG_OP_SUM, PDHCG_SCOPE_COL, true);
         pdhcg_all_reduce_scalar(state->grid_context, norms + 1, PDHCG_OP_SUM, PDHCG_SCOPE_ROW, true);
-        normalize_bound_norms_kernel<<<1, 32>>>(norms);
     }
     double factors[2];
     CUDA_CHECK(cudaMemcpy(factors, norms, sizeof(factors), cudaMemcpyDeviceToHost));
+    factors[0] = 1.0 / (sqrt(factors[0] + fixed_cone_entries_norm2(device_problem, state)) + 1.0);
+    factors[1] = 1.0 / (sqrt(factors[1]) + 1.0);
     state->constraint_bound_rescaling = factors[0];
     state->objective_vector_rescaling = factors[1];
     if (count)
@@ -1022,7 +1016,7 @@ void pdhcg_device_rescale_problem(const pdhg_parameters_t *params,
     state->constraint_bound_rescaling = 1.0;
     state->objective_vector_rescaling = 1.0;
     if (params->bound_objective_rescaling)
-        scale_bounds_and_objective(state);
+        scale_bounds_and_objective(state, device_problem);
     finalize_quadratic(state, &workspace);
     char *fixed = NULL;
     if (device_problem->cones.is_fixed && columns)
