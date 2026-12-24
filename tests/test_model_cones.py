@@ -68,6 +68,35 @@ def test_warm_start_keeps_cone_solution(solver_device, cone_type) -> None:
     assert model.Status == "OPTIMAL"
 
 
+@pytest.mark.parametrize("sense, sign", [("L", 1), ("G", -1)])
+def test_quadratic_constraint_from_file(solver_device, tmp_path, sense, sign) -> None:
+    # min -x - y subject to x + x^2 + 2 y^2 <= 1, or its negative with >=.
+    path = tmp_path / "ellipse.qps"
+    path.write_text(f"""NAME ELLIPSE
+ROWS
+ N OBJ
+ {sense} ROW
+COLUMNS
+ X OBJ -1 ROW {sign}
+ Y OBJ -1
+RHS
+ RHS ROW {sign}
+BOUNDS
+ FR BND X
+ FR BND Y
+QCMATRIX ROW
+ X X {sign}
+ Y Y {2 * sign}
+ENDATA
+""")
+    model = Model.read_file(str(path))
+    assert model.num_vars == 2
+    _quiet_model(model).optimize(device=solver_device)
+    assert model.Status == "OPTIMAL"
+    x = np.sqrt(5.0 / 6.0) - 0.5
+    np.testing.assert_allclose(model.X, [x, x / 2 + 0.25], atol=1e-4)
+
+
 def test_model_rejects_legacy_cone_dicts() -> None:
     with pytest.raises(TypeError, match="ConeSpec"):
         Model(

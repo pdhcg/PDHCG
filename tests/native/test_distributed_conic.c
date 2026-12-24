@@ -18,6 +18,7 @@ limitations under the License.
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #ifdef PDHCG_COMPILE_DISTRIBUTED
 #include <mpi.h>
@@ -364,43 +365,25 @@ static qp_problem_t *make_local_affine_soc_problem(void)
         objective, NULL, NULL, NULL, &A, NULL, NULL, NULL, NULL, NULL, 0, NULL, &F, offset, 1, &cone);
 }
 
+/* min -x0 - x1 - x2 - x3 subject to x0^2 + x1^2 <= 1, x2 + x2^2 + 2 x3^2 <= 1, x2 <= 3 and x0 - x3 <= 5. */
 static qp_problem_t *make_qcqp_problem(void)
 {
-    static const int row_ptr[] = {0, 0};
-    static const int col_ind[] = {0};
-    static const double values[] = {0.0};
-    static const double objective[] = {-1.0};
-    static const double con_lb[] = {-INFINITY};
-    static const double con_ub[] = {1.0};
-    matrix_desc_t A = {0};
-    A.m = 1;
-    A.n = 1;
-    A.fmt = matrix_csr;
-    A.data.csr.nnz = 0;
-    A.data.csr.row_ptr = row_ptr;
-    A.data.csr.col_ind = col_ind;
-    A.data.csr.vals = values;
+    const double objective[] = {-1.0, -1.0, -1.0, -1.0};
+    const double values[] = {0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 1, 0, 0, -1};
+    const double con_ub[] = {1.0, 3.0, 1.0, 5.0};
+    const int qc_rows[] = {0, 2}, offsets[] = {0, 2, 4}, diagonal[] = {0, 1, 2, 3};
+    const double squares[] = {1.0, 1.0, 1.0, 2.0};
+    matrix_desc_t A = {.m = 4, .n = 4, .fmt = matrix_dense, .data.dense.A = values};
     qp_problem_t *problem = create_qp_problem(
-        objective, NULL, NULL, NULL, &A, con_lb, con_ub, NULL, NULL, NULL, 0, NULL, NULL, NULL, 0, NULL);
+        objective, NULL, NULL, NULL, &A, NULL, con_ub, NULL, NULL, NULL, 0, NULL, NULL, NULL, 0, NULL);
     if (!problem)
         return NULL;
-
-    problem->num_quadratic_constraints = 1;
-    problem->quadratic_constraint_row_indices = (int *)calloc(1, sizeof(int));
-    problem->quadratic_constraint_offsets = (int *)malloc(2 * sizeof(int));
-    problem->quadratic_constraint_rows = (int *)calloc(1, sizeof(int));
-    problem->quadratic_constraint_cols = (int *)calloc(1, sizeof(int));
-    problem->quadratic_constraint_values = (double *)malloc(sizeof(double));
-    if (!problem->quadratic_constraint_row_indices || !problem->quadratic_constraint_offsets ||
-        !problem->quadratic_constraint_rows || !problem->quadratic_constraint_cols ||
-        !problem->quadratic_constraint_values)
-    {
-        qp_problem_free(problem);
-        return NULL;
-    }
-    problem->quadratic_constraint_offsets[0] = 0;
-    problem->quadratic_constraint_offsets[1] = 1;
-    problem->quadratic_constraint_values[0] = 1.0;
+    problem->num_quadratic_constraints = 2;
+    problem->quadratic_constraint_row_indices = (int *)memcpy(malloc(sizeof(qc_rows)), qc_rows, sizeof(qc_rows));
+    problem->quadratic_constraint_offsets = (int *)memcpy(malloc(sizeof(offsets)), offsets, sizeof(offsets));
+    problem->quadratic_constraint_rows = (int *)memcpy(malloc(sizeof(diagonal)), diagonal, sizeof(diagonal));
+    problem->quadratic_constraint_cols = (int *)memcpy(malloc(sizeof(diagonal)), diagonal, sizeof(diagonal));
+    problem->quadratic_constraint_values = (double *)memcpy(malloc(sizeof(squares)), squares, sizeof(squares));
     return problem;
 }
 
@@ -808,8 +791,13 @@ int main(int argc, char **argv)
         result = solve_qp_problem_distributed(&parameters, problem);
         if (rank == 0)
         {
-            if (!result || result->termination_reason != TERMINATION_REASON_OPTIMAL || result->num_variables != 1 ||
-                fabs(result->primal_solution[0] - 1.0) > 2e-4)
+            const double u = sqrt(5.0 / 6.0);
+            const double x[] = {sqrt(0.5), sqrt(0.5), u - 0.5, 0.5 * u}, y[] = {-sqrt(0.5), 0, -0.5 / u, 0};
+            double error = result && result->num_variables == 4 && result->num_constraints == 4 ? 0.0 : INFINITY;
+            for (int i = 0; i < 4 && error < INFINITY; ++i)
+                error =
+                    fmax(error, fmax(fabs(result->primal_solution[i] - x[i]), fabs(result->dual_solution[i] - y[i])));
+            if (!result || result->termination_reason != TERMINATION_REASON_OPTIMAL || error > 2e-4)
             {
                 fprintf(stderr, "distributed QCQP reformulation returned an incorrect solution\n");
                 failed = 1;

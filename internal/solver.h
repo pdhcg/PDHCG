@@ -19,6 +19,7 @@ limitations under the License.
 
 #include "pdhcg_types.h"
 #include "presolve_wrapper.h"
+#include <stdbool.h>
 
 #ifdef __cplusplus
 extern "C"
@@ -32,7 +33,20 @@ extern "C"
         PDHCG_POSTSOLVE_PRIMAL_ONLY, /* primal is in original space; dual fields are zero */
     } pdhcg_postsolve_status_t;
 
+    /* The problem that is solved in place of the given one: quadratic rows are cones. */
+    typedef struct
+    {
+        const qp_problem_t *given;
+        qp_problem_t *conic; /* NULL without quadratic rows */
+        const qp_problem_t *problem;
+    } reformulation_t;
+
     pdhcg_result_t *optimize(const pdhg_parameters_t *params, const qp_problem_t *original_problem);
+
+    /* Returns false if a quadratic row is not supported. */
+    bool pdhcg_reformulate(const qp_problem_t *given, const pdhg_parameters_t *params, reformulation_t *reformulation);
+    void pdhcg_restore_result(pdhcg_result_t *result, const reformulation_t *reformulation);
+    void pdhcg_reformulation_free(reformulation_t *reformulation);
 
     int pdhcg_validate_fixed_cone_sections(const qp_problem_t *problem);
 

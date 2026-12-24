@@ -241,6 +241,10 @@ to row `quadratic_constraint_row_indices[i]`. `quadratic_constraint_offsets`
 has `num_quadratic_constraints + 1` entries and starts at zero. The parser
 orders each constraint's entries by row.
 
+A quadratic constraint must have a diagonal matrix, with nonnegative entries in a
+`<=` row or nonpositive entries in a `>=` row. The solver turns it into a
+second-order cone; the dual value of its row is the multiplier of the constraint.
+
 ## Restart Parameters
 
 ```c

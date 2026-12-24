@@ -27,7 +27,6 @@ limitations under the License.
 #include "permute.h"
 #include "preprocess.h"
 #include "presolve_wrapper.h"
-#include "qcqp_transform.h"
 #include "solver.h"
 #include "solver_state.h"
 #include "spmv_backend.h"
@@ -418,26 +417,15 @@ pdhcg_result_t *distributed_optimize(const pdhg_parameters_t *params, const qp_p
     if (fixed_section_invalid)
         return NULL;
 
-    const qp_problem_t *input_problem = original_problem;
-    qp_problem_t *transformed = NULL;
-    int transform_failed = 0;
+    reformulation_t reformulation = {};
+    int reformulation_failed = 0;
     if (rank_global == 0)
     {
-        if (!original_problem)
-            transform_failed = 1;
-        else if (original_problem->num_quadratic_constraints > 0)
-        {
-            transformed = qcqp_to_socp_qp(original_problem, params->default_cone_type);
-            transform_failed = transformed == NULL;
-            original_problem = transformed;
-            if (transformed && params->verbose >= 1)
-                fprintf(stderr, "[QCQP] %d quadratic constraint(s) reformulated; %d vars, %d rows, %d nnz.\n",
-                        input_problem->num_quadratic_constraints, transformed->num_variables,
-                        transformed->num_constraints, transformed->constraint_matrix_num_nonzeros);
-        }
+        reformulation_failed = !original_problem || !pdhcg_reformulate(original_problem, params, &reformulation);
+        original_problem = reformulation.problem;
     }
-    MPI_Bcast(&transform_failed, 1, MPI_INT, 0, MPI_COMM_WORLD);
-    if (transform_failed)
+    MPI_Bcast(&reformulation_failed, 1, MPI_INT, 0, MPI_COMM_WORLD);
+    if (reformulation_failed)
         return NULL;
 
     select_valid_grid_size(params, original_problem, &sub_params);
@@ -479,12 +467,12 @@ pdhcg_result_t *distributed_optimize(const pdhg_parameters_t *params, const qp_p
         if (grid_context.rank_global == 0)
         {
             result = pdhcg_create_result_from_presolve(presolve_info, original_problem);
-            restore_qcqp_result_dimensions(result, transformed ? input_problem : NULL);
+            pdhcg_restore_result(result, &reformulation);
             if (result)
                 pdhg_final_log(result, params);
             if (presolve_info)
                 pdhcg_presolve_info_free(presolve_info);
-            qp_problem_free(transformed);
+            pdhcg_reformulation_free(&reformulation);
             destroy_parallel_context(&grid_context);
             return result;
         }
@@ -532,11 +520,11 @@ pdhcg_result_t *distributed_optimize(const pdhg_parameters_t *params, const qp_p
 
     if (grid_context.rank_global == 0)
     {
-        restore_qcqp_result_dimensions(result, transformed ? input_problem : NULL);
+        pdhcg_restore_result(result, &reformulation);
         if (result)
             pdhg_final_log(result, params);
         pdhcg_presolve_info_free(presolve_info);
-        qp_problem_free(transformed);
+        pdhcg_reformulation_free(&reformulation);
     }
 
     destroy_parallel_context(&grid_context);

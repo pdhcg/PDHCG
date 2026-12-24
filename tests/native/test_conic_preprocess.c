@@ -292,13 +292,13 @@ static void check_permutations(void)
     qp_problem_free(original);
 }
 
-static void check_qcqp_retains_cones(const pdhg_parameters_t *params, int pin)
+static void check_qcqp_retains_cones(const pdhg_parameters_t *params, int linear)
 {
-    enum { N = 6 };
+    enum { N = 6, M = 3 };
     double c[N] = {0}, a[N] = {0};
-    double x[] = {2, 0.5, 1, 0.4, 2, 3}, y = 0.125;
+    double x[] = {2, 0.5, 1, 0.4, 2, 3}, y = -0.125;
     double lower = -INFINITY, upper = 4;
-    if (!pin)
+    if (linear)
         a[2] = 0.25;
     matrix_desc_t A = {.m = 1, .n = N, .fmt = matrix_dense, .data.dense.A = a};
     char fixed[] = {1, 0, 0};
@@ -327,53 +327,61 @@ static void check_qcqp_retains_cones(const pdhg_parameters_t *params, int pin)
         qp_problem_free(original);
         return;
     }
+    const int standard = params->default_cone_type == CONE_STANDARD_SOC;
     qp_problem_t *working = preprocess_conic_problem(reformulated);
     check(working && working != reformulated, "small PSD normalization follows QCQP reformulation");
     if (working && working != reformulated)
     {
-        check(working->num_variables == N + 3 && working->num_constraints == 3 &&
-              working->num_quadratic_constraints == 0 && working->cones.num_cones == 3,
-              "QCQP appends a cone instead of replacing original cones");
-        if (working->cones.num_cones == 3)
-        {
-            check(working->cones.type[0] == CONE_ROTATED_SOC && working->cones.v_dim[0] == 1 &&
-                  working->cones.start_idx[0] == 0 && working->cones.type[1] == CONE_POWER &&
-                  working->cones.start_idx[1] == 3 && working->cones.power_alpha[1] == 0.3 &&
-                  working->cones.type[2] == params->default_cone_type && working->cones.start_idx[2] == N,
-                  "QCQP preserves original cone types, indices, and power alpha");
-            check(working->cones.is_fixed[3] && working->cones.is_fixed[7] == pin &&
-                  working->cones.is_fixed[8] == pin, "old and new QCQP fixed coordinates coexist");
-        }
+        check(working->num_variables == N && working->num_constraints == M &&
+              working->num_quadratic_constraints == 0 && working->cones.num_cones == 2 &&
+              working->affine_cones.num_cones == 1,
+              "the quadratic row becomes an affine cone without new variables");
+        check(working->affine_cones.type[0] == params->default_cone_type &&
+              working->affine_cones.start_idx[0] == 0 && working->affine_cones.v_dim[0] == 1,
+              "the affine cone has the requested type");
+        check(working->cones.type[0] == CONE_ROTATED_SOC && working->cones.v_dim[0] == 1 &&
+              working->cones.start_idx[0] == 0 && working->cones.type[1] == CONE_POWER &&
+              working->cones.start_idx[1] == 3 && working->cones.power_alpha[1] == 0.3 && working->cones.is_fixed[3],
+              "QCQP preserves original cone types, indices, power alpha and fixed coordinates");
         const int permutation[] = {1, 0, 2, 3, 4, 5};
         for (int i = 0; i < N; ++i)
             check(working->primal_start[i] == x[permutation[i]], "QCQP preserves and permutes original warm start");
-        double s = params->default_cone_type == CONE_STANDARD_SOC ? 3 * sqrt(2.0) * 0.5 : 4;
-        double t = params->default_cone_type == CONE_STANDARD_SOC ? 5 * sqrt(2.0) * 0.5 : 1;
-        check_value(working->primal_start[6], 0, 0, "new QCQP vector start is zero");
-        check_value(working->primal_start[7], pin ? s : 0, 1e-15, "new QCQP first scalar pin value");
-        check_value(working->primal_start[8], pin ? t : 0, 1e-15, "new QCQP second scalar pin value");
-        check(working->dual_start && working->dual_start[0] == y &&
-              working->dual_start[1] == 0 && working->dual_start[2] == 0,
-              "QCQP preserves dual start and zeros new rows");
-        check(working->constraint_matrix->col_ind[working->constraint_matrix->row_ptr[1]] == 1,
-              "QCQP linking row follows the original PSD2 column swap");
-        pdhcg_result_t result = {.num_variables = N + 3, .num_constraints = 3};
-        result.primal_solution = malloc((N + 3) * sizeof(double));
-        result.reduced_cost = malloc((N + 3) * sizeof(double));
-        result.dual_solution = malloc(3 * sizeof(double));
-        for (int i = 0; i < N + 3; ++i)
+
+        /* (x0, sqrt(2), (4 - a'x) / sqrt(8)) with x0 = 2 and the multiplier 0.125 */
+        const double root = sqrt(0.5);
+        const double offset[] = {0, standard ? 0 : 2 * root, standard ? 2 : 2 * root};
+        const double dual[] = {-0.5, standard ? 0 : 0.5 * root, standard ? 0.5 : 0.5 * root};
+        const CsrComponent *matrix = working->constraint_matrix;
+        for (int i = 0; i < M; ++i)
         {
-            result.primal_solution[i] = i < N ? 10 + permutation[i] : -99;
-            result.reduced_cost[i] = i < N ? 20 + permutation[i] : -99;
+            check_value(working->affine_cone_offset[i], offset[i], 1e-15, "offset of the affine cone");
+            check_value(working->dual_start[i], dual[i], 1e-15, "dual start of the affine cone");
+            check(isinf(working->constraint_lower_bound[i]) && isinf(working->constraint_upper_bound[i]),
+                  "rows of the affine cone have no other bounds");
         }
-        result.dual_solution[0] = 30;
-        result.dual_solution[1] = result.dual_solution[2] = -99;
+        check(matrix->row_ptr[1] == 1 && matrix->col_ind[0] == 1, "the row of x0 follows the PSD2 column swap");
+        check_value(matrix->val[0], 1, 1e-15, "the largest coefficient is 1");
+        check(matrix->row_ptr[2] - matrix->row_ptr[1] == (linear && standard) &&
+              matrix->row_ptr[3] - matrix->row_ptr[2] == linear, "rows that hold the linear part");
+        if (linear)
+            check_value(matrix->val[matrix->row_ptr[2]], standard ? -0.0625 : -0.125 * root, 1e-15, "the linear part");
+
+        pdhcg_result_t result = {.num_variables = N, .num_constraints = M};
+        result.primal_solution = malloc(N * sizeof(double));
+        result.reduced_cost = malloc(N * sizeof(double));
+        result.dual_solution = malloc(M * sizeof(double));
+        for (int i = 0; i < N; ++i)
+        {
+            result.primal_solution[i] = 10 + permutation[i];
+            result.reduced_cost[i] = 20 + permutation[i];
+        }
+        result.dual_solution[0] = -99;
+        result.dual_solution[1] = 10;
+        result.dual_solution[2] = 30;
         postprocess_conic_solution(&result, reformulated);
-        check(result.num_variables == N + 3 && result.num_constraints == 3,
-              "conic postprocessing preserves QCQP dimensions until their own restoration");
-        restore_qcqp_result_dimensions(&result, original);
-        check(result.num_variables == N && result.num_constraints == 1 && result.dual_solution[0] == 30,
-              "QCQP postprocessing removes auxiliary result dimensions");
+        restore_qcqp_result(&result, original, reformulated);
+        check(result.num_variables == N && result.num_constraints == 1, "QCQP postprocessing restores the rows");
+        check_value(result.dual_solution[0], standard ? -10 : -15 * root, 1e-13, "multiplier of the quadratic row");
         for (int i = 0; i < N; ++i)
             check(result.primal_solution[i] == 10 + i && result.reduced_cost[i] == 20 + i,
                   "QCQP postprocessing also restores original PSD coordinates");
@@ -383,7 +391,7 @@ static void check_qcqp_retains_cones(const pdhg_parameters_t *params, int pin)
     }
     free_preprocessed_conic_problem(working, reformulated);
     qp_problem_free(reformulated);
-    check(original->num_variables == N && original->cones.num_cones == 2 &&
+    check(original->num_variables == N && original->num_constraints == 1 && original->cones.num_cones == 2 &&
           original->cones.type[0] == CONE_PSD && original->cones.is_fixed[3] &&
           original->primal_start[0] == x[0] && original->dual_start[0] == y,
           "QCQP preprocessing does not mutate the source");

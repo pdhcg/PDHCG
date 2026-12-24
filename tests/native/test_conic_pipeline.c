@@ -74,13 +74,14 @@ pdhcg_presolve_info_t *pdhcg_presolve(const qp_problem_t *original, const pdhg_p
     (void)params;
     ++presolve_calls;
     check(original->num_quadratic_constraints == 0, "QCQP is reformulated before presolve");
-    check(original->cones.num_cones == (with_qcqp ? 2 : 1) &&
+    check(original->cones.num_cones == 1 &&
           original->cones.type[0] == CONE_PSD && original->cones.v_dim[0] == (solved_in_presolve ? 2 : 3),
           "presolve receives the original PSD representation");
     if (with_qcqp)
-        check(original->num_variables == 9 && original->num_constraints == 4 &&
-              original->cones.type[1] == CONE_ROTATED_SOC && original->cones.start_idx[1] == 6,
-              "presolve receives appended QCQP variables and cone metadata");
+        check(original->num_variables == 6 && original->num_constraints == 4 &&
+              original->affine_cones.num_cones == 1 && original->affine_cones.type[0] == CONE_ROTATED_SOC &&
+              original->affine_cones.start_idx[0] == 1,
+              "presolve receives the quadratic row as an affine cone");
     pdhcg_presolve_info_t *info = calloc(1, sizeof(*info));
     info->presolve_status = PDHCG_PRESOLVE_STATUS_REDUCED;
     info->problem_solved_during_presolve = solved_in_presolve != 0;
@@ -151,12 +152,6 @@ pdhcg_postsolve_status_t pdhcg_postsolve_detailed(const pdhcg_presolve_info_t *i
     double *rc = calloc((size_t)original->num_variables, sizeof(double));
     for (int i = 0; i < n; ++i)
         x[(n == 1 ? 5 : 3) + i] = result->primal_solution[i] + recovery_error;
-    if (with_qcqp)
-    {
-        x[6] = sqrt(2.0) * x[5];
-        x[7] = 100;
-        x[8] = 1;
-    }
     free(result->primal_solution);
     free(result->dual_solution);
     free(result->reduced_cost);

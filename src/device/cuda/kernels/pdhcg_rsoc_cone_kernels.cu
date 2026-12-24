@@ -1895,7 +1895,7 @@ __global__ void project_rotated_soc_diag_q_kernel(double *__restrict__ pdhg_prim
 
     const double INV_SQRT2 = 0.7071067811865475;
     /* Fast path: no Q on cone slots (w_s = w_t = 1 and all w_v_i = 1) and uniform d_v = d_st.
-       This is the COMMON case for QCQP transform aux vars. Reduces to LP-style RSOC closed form. */
+       Reduces to LP-style RSOC closed form. */
     if (q_s == 0.0 && q_t == 0.0)
     {
         bool no_cone_Q = true;
