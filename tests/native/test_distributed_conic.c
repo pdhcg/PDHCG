@@ -687,7 +687,7 @@ int main(int argc, char **argv)
         failed |= check_reduced_costs(parameters, rank, true);
 
         parameters.termination_evaluation_frequency = 1;
-        parameters.termination_criteria.iteration_limit = 1;
+        parameters.termination_criteria.iteration_limit = 0; /* one step could reach the optimum */
         const norm_type_t fixed_section_norms[] = {NORM_TYPE_L_INF, NORM_TYPE_L2};
         for (int norm = 0; norm < 2; ++norm)
         {
@@ -697,7 +697,7 @@ int main(int argc, char **argv)
             if (rank == 0)
             {
                 if (!result || result->termination_reason != TERMINATION_REASON_ITERATION_LIMIT ||
-                    result->total_count != 1)
+                    result->total_count != 0)
                 {
                     fprintf(stderr,
                             "distributed large-step fixed-endpoint warm start was accepted with norm %d\n",
